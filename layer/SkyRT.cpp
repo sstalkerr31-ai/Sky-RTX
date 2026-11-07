@@ -3579,6 +3579,33 @@ static void CensusToggle() {
     }
 }
 
+// castprobe: main-pass draws that stay out of the ray scene - fragment shader -> draws, triangles, reasons (bits)
+struct MissEnt { uint64_t draws = 0, tris = 0; uint32_t why = 0; };
+static std::mutex g_missMtx;
+static std::unordered_map<uint64_t, MissEnt> g_miss;
+enum MissWhy : uint32_t { MissHidden = 1, MissBlended = 2, MissInstanced = 4, MissFormat = 8, MissIndex32 = 16, MissNonIndexed = 32 };
+static void NoteMiss(uint64_t fs, uint64_t tris, uint32_t why) {
+    std::lock_guard<std::mutex> lk(g_missMtx);
+    if (g_miss.size() > 2000 && !g_miss.count(fs)) return;
+    MissEnt& e = g_miss[fs];
+    e.draws++; e.tris += tris; e.why |= why;
+}
+static void DumpMiss() {
+    std::vector<std::pair<uint64_t, MissEnt>> v;
+    { std::lock_guard<std::mutex> lk(g_missMtx); for (auto& kv : g_miss) v.emplace_back(kv.first, kv.second); g_miss.clear(); }
+    std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, MissEnt>& a, const std::pair<uint64_t, MissEnt>& b) { return a.second.tris > b.second.tris; });
+    std::string out;
+    for (size_t i = 0; i < v.size() && i < 14; ++i) {
+        const uint32_t w = v[i].second.why;
+        char s[300];
+        snprintf(s, sizeof s, "\n    %s: %llu draws, %llu tris -%s%s%s%s%s%s", FsName(v[i].first).c_str(), (unsigned long long)v[i].second.draws, (unsigned long long)v[i].second.tris,
+                 w & MissHidden ? " hidden (hidefs)" : "", w & MissBlended ? " blended / not opaque" : "", w & MissInstanced ? " instanced" : "",
+                 w & MissFormat ? " no float3 position" : "", w & MissIndex32 ? " 32-bit / no index" : "", w & MissNonIndexed ? " non-indexed draw" : "");
+        out += s;
+    }
+    if (!out.empty()) Logf("castprobe: drawn in the main pass but NOT in the ray scene (last ~5 s, by triangles):%s", out.c_str());
+}
+
 static void MainDraw(DeviceData* d, VkCommandBuffer cb, bool indirect, VkBuffer indBuf, VkDeviceSize indOff, uint32_t drawCount,
                      uint32_t stride, const VkDrawIndexedIndirectCommand* direct) {
     bool isMainCb;
@@ -3742,6 +3769,21 @@ static void MainDraw(DeviceData* d, VkCommandBuffer cb, bool indirect, VkBuffer 
     VkDeviceAddress va = 0, ia = 0;
     const bool bufsOk = fmtOk && binding < 8 && st.vb[binding] && st.ib && st.ibType == VK_INDEX_TYPE_UINT16 && vstride >= 12 &&
                         BufInfoOf(d, st.vb[binding], vbi) && BufInfoOf(d, st.ib, ibi);
+    if (g_castProbe && isMainCb && !bufsOk && !isWater) {
+        uint32_t why = 0;
+        {
+            std::lock_guard<std::mutex> lk(d->regMtx);
+            auto pit = d->pipes.find(st.pipe);
+            if (pit != d->pipes.end()) {
+                if (IsHiddenFs(pit->second.fsHash)) why |= MissHidden;
+                else if (!pit->second.opaque) why |= MissBlended;
+                if (pit->second.instanced && !isProp) why |= MissInstanced;
+            }
+        }
+        if (!why && !fmtOk) why |= MissFormat;
+        if (!why) why |= MissIndex32;
+        NoteMiss(fsHash, direct ? (uint64_t)direct->indexCount / 3 * std::max(1u, direct->instanceCount) : 0, why);
+    }
     if (bufsOk) {
         VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         ai.buffer = st.vb[binding];
@@ -5313,6 +5355,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             out += t;
         }
         if (all) Logf("castprobe: sun shadow ray hits in the last ~5 s (every 64th pixel): %llu, by what they hit:%s", (unsigned long long)all, out.c_str());
+        DumpMiss();
         {   // what the middle of the screen is: level ground (its terrain materials) or a cached geometry (its shader)
             const uint32_t* c = d->castPtr + n * 5;
             float ct = 0.0f, cl = 0.0f;
@@ -6786,6 +6829,17 @@ static VKAPI_ATTR void VKAPI_CALL SkyRT_CmdDraw(VkCommandBuffer cb, uint32_t ver
     if (!d) return;
     g_cDraw.fetch_add(1, std::memory_order_relaxed);
     TpOnDraw(d, cb);
+    if (g_castProbe) {   // non-indexed draws never reach the ray scene (except the grass): note what they are
+        bool inMain;
+        { std::lock_guard<std::mutex> lk(d->paintMtx); inMain = d->mainCb.count(cb) != 0; }
+        if (inMain) {
+            uint64_t fs = 0;
+            VkPipeline pipe = VK_NULL_HANDLE;
+            { std::lock_guard<std::mutex> lk(d->cmdMtx); auto it = d->cmdState.find(cb); if (it != d->cmdState.end()) pipe = it->second.pipe; }
+            { std::lock_guard<std::mutex> lk(d->regMtx); auto pit = d->pipes.find(pipe); if (pit != d->pipes.end()) fs = pit->second.fsHash; }
+            if (fs) NoteMiss(fs, (uint64_t)vertexCount / 3 * std::max(1u, instanceCount), MissNonIndexed);
+        }
+    }
     CensusOther(d, cb, false);
     WaterPassProbe(d, cb);
     if (g_ppState.load(std::memory_order_relaxed) && PassProbeDraw(d, cb)) return;
