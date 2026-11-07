@@ -655,7 +655,7 @@ struct DeviceData {
     std::unordered_map<VkCommandBuffer, FrameGeo> frameGeo;          // geoMtx
     FrameGeo waterFg;                                                 // geoMtx: water drawn in its own pass, merged into the next trace pass
     FrameGeo pendStatic;                                              // the static draws of the previous trace pass: their matrices are readable now
-    struct Churn { uint32_t fresh = 0, seen = 0; bool moving = false; };   // new places / places met again
+    struct Churn { uint32_t fresh = 0, seen = 0; uint64_t since = 0; bool moving = false; };   // new places / places met again / first new place
     std::unordered_set<GeoKey, GeoKeyHash> banned;   // cacheMtx: meshes the rays met in front of what the game drew (stale buffers, wrong place): out until the next level
     int guardSlot = -1; uint64_t guardFrom = 0;
     VkPipeline boundsPipe = VK_NULL_HANDLE; VkPipelineLayout boundsPl = VK_NULL_HANDLE; bool boundsTried = false;
@@ -5019,9 +5019,11 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             if (it == d->geoCache.end() && hasXf) {
                 DeviceData::Churn& ch = d->churn[base];
                 // a copy of a still mesh is met again every frame it is on the screen; a moving mesh's places are each met once.
-                // Many new places that are hardly ever met again (or simply too many): it moves. Its copies go, it stays out of the cache
+                // A forest is one tree mesh at a hundred places that all come into view at once: judge only after watching ~1.5 s,
+                // by how often the places are met again. Too many places (512) is a moving mesh anyway: the cache must not explode.
+                if (!ch.fresh) ch.since = fr;
                 ++ch.fresh;
-                if ((ch.fresh > 24 && ch.seen < ch.fresh * 4) || ch.fresh > 96) {
+                if ((fr - ch.since >= 90 && ch.fresh > 24 && ch.seen < ch.fresh * 2) || ch.fresh > 512) {
                     ch.moving = true;
                     uint32_t gone = 0;
                     for (auto ci = d->geoCache.begin(); ci != d->geoCache.end();) {
@@ -5032,7 +5034,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                     }
                     d->cacheDirty = true;
                     static std::atomic<int> ml{0};
-                    if (ml.fetch_add(1) < 30) Logf("rt: a moving mesh (%u tris) keeps the cache out: %u copies removed", pg.ranges[i].primitiveCount, gone);
+                    if (ml.fetch_add(1) < 30) Logf("rt: a moving mesh (%u tris) keeps the cache out: %u copies removed (%u places, met again %u times in %llu frames)", pg.ranges[i].primitiveCount, gone, ch.fresh, ch.seen, (unsigned long long)(fr - ch.since));
                     continue;
                 }
             }
