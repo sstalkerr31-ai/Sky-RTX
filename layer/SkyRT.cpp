@@ -129,16 +129,21 @@ static const uint64_t kMatBakeVs[] = {0x80d5b0d5e9f45e34ull,    // RockFaceShMes
                                       0x56c003f7b5e9b06eull};   // GrassShSkirt (the big grass ground): the same
 static bool IsBakeVs(uint64_t vs) { for (uint64_t k : kMatBakeVs) if (k == vs) return true; return false; }
 // Grass ground is drawn with blending on but writes depth like any solid surface: without it rays fly through the ground.
-static const uint64_t kSolidBlendedVs[] = {0xa179ffcd45e93352ull, 0x56c003f7b5e9b06eull};   // GrassSh, GrassShSkirt
+static const uint64_t kSolidBlendedVs[] = {0xa179ffcd45e93352ull, 0x56c003f7b5e9b06eull,   // GrassSh, GrassShSkirt (old build)
+                                           // game 0.35.5: blended, bind1 stride 28 (GrassSh layout)
+                                           0x440b143c3ef6b1e9ull, 0x793905e582412e5full, 0x82b4f282239e1f8cull, 0xa1df6db100a5c524ull,
+                                           // game 0.35.5: blended, bind1 stride 12 + bind3 stride 24 (GrassShSkirt layout)
+                                           0x513a03338c9d6ebdull, 0x8794d15b969ec028ull, 0x94148af620eec610ull, 0x96b6af4523d59605ull};
 static bool IsSolidBlended(uint64_t vs) { for (uint64_t k : kSolidBlendedVs) if (k == vs) return true; return false; }
 // Drawn but never seen: depth-only occlusion meshes (TerrainDepth, VisibilityMeshDraw share this fragment shader) and the sun disc.
 // In the ray scene they cast shadows from nowhere and the sun disc can block the sun itself.
-static const uint64_t kHiddenFs[] = {0x3f130610b7dea335ull, 0xa2356e576d88b590ull};   // TerrainDepth / VisibilityMeshDraw, Sun
+static const uint64_t kHiddenFs[] = {0x3f130610b7dea335ull, 0xa2356e576d88b590ull,   // TerrainDepth / VisibilityMeshDraw, Sun (old build)
+                                     0xaa0d8b6c996c84d5ull};                          // Sun (game 0.35.5: vs 40f8cb81f738a89a)
 // More of them by name: the game's own shader files are hashed the same way as the shaders it creates, and every fragment shader whose
 // name contains one of the words of cfg hidefs stays out of the ray scene. "NoShadows" is the game's own word for meshes that cast
 // no shadow; clouds, light shafts (DirectionalLighting) and sky decorations are not solid either. A hash shared by several files is
 // hidden only when every one of those names matches.
-struct HiddenSet { std::unordered_set<uint64_t> fs; std::unordered_map<uint64_t, std::string> name; };
+struct HiddenSet { std::unordered_set<uint64_t> fs; std::unordered_map<uint64_t, std::string> name; std::unordered_map<uint64_t, int> water; };
 static std::atomic<const HiddenSet*> g_hideSet{nullptr};   // published once per scan, never freed (a few KB)
 static std::atomic<uint32_t> g_hideGen{0};                 // +1 per published scan: the geometry cache starts over
 static std::string g_hideFsCfg = "NoShadows,Cloud,DirectionalLighting,Constellation,MoteAnim";   // cfg hidefs
@@ -328,7 +333,7 @@ static void LogInit() {
 
         char exe[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        Logf("=== SkyRT layer loaded === version %s (build %s) pid=%lu exe=%s", SKYRT_VERSION_STR, SKYRT_BUILD, GetCurrentProcessId(), exe);
+        Logf("=== SkyRT layer loaded === version %s (build %s, game-0.35.5 hash patch 2) pid=%lu exe=%s", SKYRT_VERSION_STR, SKYRT_BUILD, GetCurrentProcessId(), exe);
         Logf("log file: %s", g_logPath);
         Logf("mode: %s", g_logOnly ? "LOG ONLY (game calls are not modified)" : "FULL (RT patching enabled)");
         Logf("if this log has no 'clean shutdown' line at the end, the game crashed or was killed");
@@ -655,7 +660,7 @@ struct DeviceData {
     std::unordered_map<VkCommandBuffer, FrameGeo> frameGeo;          // geoMtx
     FrameGeo waterFg;                                                 // geoMtx: water drawn in its own pass, merged into the next trace pass
     FrameGeo pendStatic;                                              // the static draws of the previous trace pass: their matrices are readable now
-    struct Churn { uint32_t fresh = 0, seen = 0; bool moving = false; };   // new places / places met again
+    struct Churn { uint32_t fresh = 0, seen = 0; uint64_t since = 0; bool moving = false; };   // new places / places met again / first new place
     std::unordered_set<GeoKey, GeoKeyHash> banned;   // cacheMtx: meshes the rays met in front of what the game drew (stale buffers, wrong place): out until the next level
     int guardSlot = -1; uint64_t guardFrom = 0;
     VkPipeline boundsPipe = VK_NULL_HANDLE; VkPipelineLayout boundsPl = VK_NULL_HANDLE; bool boundsTried = false;
@@ -3444,10 +3449,18 @@ static const uint64_t kWaterPairs[][2] = {
     {0xea3b35532a171fa7ull, 0x22bd2893320e865eull},   // OceanNearSurfacePatch
     {0x0f588e812739387bull, 0xc90098c3fe75c46cull},   // OceanOrbit
     {0x6daf7e1a3656f565ull, 0x3b9d766d7bcbb0a6ull},   // MeshIceRefraction (ice)
+    // game 0.35.5: candidates from the census (indexed, opaque, stride 16, once per frame outside the main pass). The log line
+    // "water geometry recognised: <name> (draw #N, K indices ...)" tells which is which: 600 indices = OceanMesh, 54150 = Ocean.
+    {0x59d4d17be7851851ull, 0x5743428dbae1c3f0ull},   // new A
+    {0xc1b97a7d822146c1ull, 0x8f76cf68af6a0e5dull},   // new B
 };
-static const char* const kWaterNames[] = {"Ocean", "OceanCinema", "OceanDark", "OceanDarkMesh", "OceanDarkMeshWet", "OceanMesh", "OceanMeshCinema", "OceanMeshWet", "OceanNearSurfacePatch", "OceanOrbit", "MeshIceRefraction"};
+static const char* const kWaterNames[] = {"Ocean", "OceanCinema", "OceanDark", "OceanDarkMesh", "OceanDarkMeshWet", "OceanMesh", "OceanMeshCinema", "OceanMeshWet", "OceanNearSurfacePatch", "OceanOrbit", "MeshIceRefraction", "newWaterA", "newWaterB"};
 static int WaterIndex(uint64_t vs, uint64_t fs) {
     for (int i = 0; i < (int)(sizeof kWaterPairs / sizeof kWaterPairs[0]); ++i) if (kWaterPairs[i][0] == vs && kWaterPairs[i][1] == fs) return i;
+    // game 0.35.5 changed every shader hash: the fragment shader is also recognised by the name of its file in the game folder
+    // (Ocean*, MeshIceRefraction; the file hash equals the runtime hash), found by ScanHiddenFs
+    const HiddenSet* hs = g_hideSet.load(std::memory_order_acquire);
+    if (hs && !hs->water.empty()) { auto it = hs->water.find(fs); if (it != hs->water.end()) return it->second; }
     return -1;
 }
 static bool IsWaterPair(uint64_t vs, uint64_t fs) { return WaterIndex(vs, fs) >= 0; }
@@ -3577,6 +3590,33 @@ static void CensusToggle() {
         for (int i = 0; i < 16; ++i) { char t[24]; snprintf(t, sizeof t, " %.3f", (double)r.second.v[i]); vals += t; }
         Logf("rt: CENSUS MAT fs %016llx | draws %llu tris %llu |%s", (unsigned long long)r.first.first, (unsigned long long)r.second.draws, (unsigned long long)r.second.tris, vals.c_str());
     }
+}
+
+// castprobe: main-pass draws that stay out of the ray scene - fragment shader -> draws, triangles, reasons (bits)
+struct MissEnt { uint64_t draws = 0, tris = 0; uint32_t why = 0; };
+static std::mutex g_missMtx;
+static std::unordered_map<uint64_t, MissEnt> g_miss;
+enum MissWhy : uint32_t { MissHidden = 1, MissBlended = 2, MissInstanced = 4, MissFormat = 8, MissIndex32 = 16, MissNonIndexed = 32 };
+static void NoteMiss(uint64_t fs, uint64_t tris, uint32_t why) {
+    std::lock_guard<std::mutex> lk(g_missMtx);
+    if (g_miss.size() > 2000 && !g_miss.count(fs)) return;
+    MissEnt& e = g_miss[fs];
+    e.draws++; e.tris += tris; e.why |= why;
+}
+static void DumpMiss() {
+    std::vector<std::pair<uint64_t, MissEnt>> v;
+    { std::lock_guard<std::mutex> lk(g_missMtx); for (auto& kv : g_miss) v.emplace_back(kv.first, kv.second); g_miss.clear(); }
+    std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, MissEnt>& a, const std::pair<uint64_t, MissEnt>& b) { return a.second.tris > b.second.tris; });
+    std::string out;
+    for (size_t i = 0; i < v.size() && i < 14; ++i) {
+        const uint32_t w = v[i].second.why;
+        char s[300];
+        snprintf(s, sizeof s, "\n    %s: %llu draws, %llu tris -%s%s%s%s%s%s", FsName(v[i].first).c_str(), (unsigned long long)v[i].second.draws, (unsigned long long)v[i].second.tris,
+                 w & MissHidden ? " hidden (hidefs)" : "", w & MissBlended ? " blended / not opaque" : "", w & MissInstanced ? " instanced" : "",
+                 w & MissFormat ? " no float3 position" : "", w & MissIndex32 ? " 32-bit / no index" : "", w & MissNonIndexed ? " non-indexed draw" : "");
+        out += s;
+    }
+    if (!out.empty()) Logf("castprobe: drawn in the main pass but NOT in the ray scene (last ~5 s, by triangles):%s", out.c_str());
 }
 
 static void MainDraw(DeviceData* d, VkCommandBuffer cb, bool indirect, VkBuffer indBuf, VkDeviceSize indOff, uint32_t drawCount,
@@ -3742,6 +3782,21 @@ static void MainDraw(DeviceData* d, VkCommandBuffer cb, bool indirect, VkBuffer 
     VkDeviceAddress va = 0, ia = 0;
     const bool bufsOk = fmtOk && binding < 8 && st.vb[binding] && st.ib && st.ibType == VK_INDEX_TYPE_UINT16 && vstride >= 12 &&
                         BufInfoOf(d, st.vb[binding], vbi) && BufInfoOf(d, st.ib, ibi);
+    if (g_castProbe && isMainCb && !bufsOk && !isWater) {
+        uint32_t why = 0;
+        {
+            std::lock_guard<std::mutex> lk(d->regMtx);
+            auto pit = d->pipes.find(st.pipe);
+            if (pit != d->pipes.end()) {
+                if (IsHiddenFs(pit->second.fsHash)) why |= MissHidden;
+                else if (!pit->second.opaque) why |= MissBlended;
+                if (pit->second.instanced && !isProp) why |= MissInstanced;
+            }
+        }
+        if (!why && !fmtOk) why |= MissFormat;
+        if (!why) why |= MissIndex32;
+        NoteMiss(fsHash, direct ? (uint64_t)direct->indexCount / 3 * std::max(1u, direct->instanceCount) : 0, why);
+    }
     if (bufsOk) {
         VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         ai.buffer = st.vb[binding];
@@ -4087,8 +4142,8 @@ static bool Invert4(const float* in, float* out) {  // column-major in / out, do
 }
 
 static void DumpUnitVectors(DeviceData* d, const DeviceData::UboRef& u) {
-    std::vector<float> f(1584 / 4);
-    if (!ReadBufHost(d, u.buf, u.off, f.data(), 1584)) { Logf("rt: UBO dump: not readable"); return; }
+    std::vector<float> f(1696 / 4);
+    if (!ReadBufHost(d, u.buf, u.off, f.data(), 1696)) { Logf("rt: UBO dump: not readable"); return; }
     Logf("rt: frame UBO scan for unit-length float3 rows (light direction candidates):");
     int n = 0;
     for (size_t row = 0; row + 3 < f.size() && n < 40; row += 4) {
@@ -4116,7 +4171,7 @@ static void ScanHiddenFs(std::string words) {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring root = exe;
     root = root.substr(0, root.find_last_of(L"\\/")) + L"\\data\\assets\\";
-    struct Grp { bool all = true; std::string first; int n = 0; };
+    struct Grp { bool all = true; std::string first; int n = 0; int water = -2; };   // water: -2 unset, -1 not water, else index in kWaterNames
     std::unordered_map<uint64_t, Grp> groups;
     WIN32_FIND_DATAW pk;
     HANDLE hp = FindFirstFileW((root + L"*").c_str(), &pk);
@@ -4136,7 +4191,10 @@ static void ScanHiddenFs(std::string words) {
                 for (const wchar_t* c = fd.cFileName; *c; ++c) nm += (char)*c;
                 bool match = false;
                 for (const std::string& s : w) if (nm.find(s) != std::string::npos) match = true;
+                int wIdx = -1;   // exact water shader names: "<name>-13f.win.fs.spv" / "-13h" (the first 11 names are the real shaders)
+                for (int q = 0; q < 11; ++q) { const size_t ln = strlen(kWaterNames[q]); if (nm.compare(0, ln, kWaterNames[q]) == 0 && nm.size() > ln && nm[ln] == '-') { wIdx = q; break; } }
                 Grp& g = groups[h];
+                g.water = (g.water == -2) ? wIdx : (g.water == wIdx ? wIdx : -1);
                 g.all = g.all && match;
                 if (g.first.empty()) g.first = nm;
                 ++g.n;
@@ -4148,6 +4206,7 @@ static void ScanHiddenFs(std::string words) {
     HiddenSet* s = new HiddenSet;
     std::string list;
     for (auto& kv : groups) s->name[kv.first] = kv.second.first;   // names of all of them, for the logs
+    for (auto& kv : groups) if (kv.second.water >= 0) s->water[kv.first] = kv.second.water;
     for (auto& kv : groups)
         if (kv.second.all && !w.empty()) {
             s->fs.insert(kv.first);
@@ -4156,6 +4215,8 @@ static void ScanHiddenFs(std::string words) {
     g_hideSet.store(s, std::memory_order_release);
     g_hideGen.fetch_add(1);
     Logf("rt: hidefs=%s: %zu fragment shaders of %zu stay out of the ray scene:%s", words.c_str(), s->fs.size(), groups.size(), list.c_str());
+    { std::string wl; for (auto& kv : s->water) { char t[64]; snprintf(t, sizeof t, " %s=%016llx", kWaterNames[kv.second], (unsigned long long)kv.first); wl += t; }
+      Logf("rt: water shaders found by file name: %zu%s", s->water.size(), wl.c_str()); }
 }
 
 static void LoadCfg(bool logIt) {  // SkyRT.cfg next to the DLL, re-read while the game runs
@@ -5019,9 +5080,11 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             if (it == d->geoCache.end() && hasXf) {
                 DeviceData::Churn& ch = d->churn[base];
                 // a copy of a still mesh is met again every frame it is on the screen; a moving mesh's places are each met once.
-                // Many new places that are hardly ever met again (or simply too many): it moves. Its copies go, it stays out of the cache
+                // A forest is one tree mesh at a hundred places that all come into view at once: judge only after watching ~1.5 s,
+                // by how often the places are met again. Too many places (512) is a moving mesh anyway: the cache must not explode.
+                if (!ch.fresh) ch.since = fr;
                 ++ch.fresh;
-                if ((ch.fresh > 24 && ch.seen < ch.fresh * 4) || ch.fresh > 96) {
+                if ((fr - ch.since >= 90 && ch.fresh > 24 && ch.seen < ch.fresh * 2) || ch.fresh > 512) {
                     ch.moving = true;
                     uint32_t gone = 0;
                     for (auto ci = d->geoCache.begin(); ci != d->geoCache.end();) {
@@ -5032,7 +5095,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                     }
                     d->cacheDirty = true;
                     static std::atomic<int> ml{0};
-                    if (ml.fetch_add(1) < 30) Logf("rt: a moving mesh (%u tris) keeps the cache out: %u copies removed", pg.ranges[i].primitiveCount, gone);
+                    if (ml.fetch_add(1) < 30) Logf("rt: a moving mesh (%u tris) keeps the cache out: %u copies removed (%u places, met again %u times in %llu frames)", pg.ranges[i].primitiveCount, gone, ch.fresh, ch.seen, (unsigned long long)(fr - ch.since));
                     continue;
                 }
             }
@@ -5311,6 +5374,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             out += t;
         }
         if (all) Logf("castprobe: sun shadow ray hits in the last ~5 s (every 64th pixel): %llu, by what they hit:%s", (unsigned long long)all, out.c_str());
+        DumpMiss();
         {   // what the middle of the screen is: level ground (its terrain materials) or a cached geometry (its shader)
             const uint32_t* c = d->castPtr + n * 5;
             float ct = 0.0f, cl = 0.0f;
@@ -5717,7 +5781,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
     }
     {
         float sc[3] = {}, ac[3] = {}, kc[3] = {};
-        const bool ok = ReadBufHost(d, ubo.buf, ubo.off + 912, sc, sizeof sc) && ReadBufHost(d, ubo.buf, ubo.off + 944, ac, sizeof ac) && ReadBufHost(d, ubo.buf, ubo.off + 1184, kc, sizeof kc) &&
+        const bool ok = ReadBufHost(d, ubo.buf, ubo.off + 912, sc, sizeof sc) && ReadBufHost(d, ubo.buf, ubo.off + 944, ac, sizeof ac) && ReadBufHost(d, ubo.buf, ubo.off + 1296, kc, sizeof kc) &&
                         FiniteMat(sc, 3) && FiniteMat(ac, 3) && FiniteMat(kc, 3);
         par->sunCol[0] = sc[0]; par->sunCol[1] = sc[1]; par->sunCol[2] = sc[2]; par->sunCol[3] = ok ? 1.0f : 0.0f;
         par->ambCol[0] = ac[0]; par->ambCol[1] = ac[1]; par->ambCol[2] = ac[2]; par->ambCol[3] = 0.0f;
@@ -6301,7 +6365,7 @@ static VKAPI_ATTR void VKAPI_CALL SkyRT_UpdateDescriptorSets(VkDevice device, ui
                 continue;
             for (uint32_t k = 0; k < w.descriptorCount; ++k) {
                 const VkDescriptorBufferInfo& bi = w.pBufferInfo[k];
-                if (bi.range != 1584) continue;
+                if (bi.range != 1584 && bi.range != 1696) continue;
                 d->uboWrites++;
                 std::lock_guard<std::mutex> lk(d->uboMtx);
                 if (w.dstSet && d->setUbo.size() < 200000) d->setUbo[w.dstSet] = DeviceData::UboRef{bi.buffer, bi.offset};
@@ -6362,7 +6426,7 @@ static void LogStep5Info(DeviceData* d) {
         std::lock_guard<std::mutex> lk(d->uboMtx);
         cands = d->uboCands;
     }
-    Logf("  global frame UBO candidates (descriptor range == 1584): %zu, matching descriptor writes so far: %llu",
+    Logf("  global frame UBO candidates (descriptor range == 1584/1696): %zu, matching descriptor writes so far: %llu",
          cands.size(), (unsigned long long)d->uboWrites.load());
     for (size_t i = 0; i < cands.size() && i < 6; ++i) {
         float m[16] = {};
@@ -6784,6 +6848,17 @@ static VKAPI_ATTR void VKAPI_CALL SkyRT_CmdDraw(VkCommandBuffer cb, uint32_t ver
     if (!d) return;
     g_cDraw.fetch_add(1, std::memory_order_relaxed);
     TpOnDraw(d, cb);
+    if (g_castProbe) {   // non-indexed draws never reach the ray scene (except the grass): note what they are
+        bool inMain;
+        { std::lock_guard<std::mutex> lk(d->paintMtx); inMain = d->mainCb.count(cb) != 0; }
+        if (inMain) {
+            uint64_t fs = 0;
+            VkPipeline pipe = VK_NULL_HANDLE;
+            { std::lock_guard<std::mutex> lk(d->cmdMtx); auto it = d->cmdState.find(cb); if (it != d->cmdState.end()) pipe = it->second.pipe; }
+            { std::lock_guard<std::mutex> lk(d->regMtx); auto pit = d->pipes.find(pipe); if (pit != d->pipes.end()) fs = pit->second.fsHash; }
+            if (fs) NoteMiss(fs, (uint64_t)vertexCount / 3 * std::max(1u, instanceCount), MissNonIndexed);
+        }
+    }
     CensusOther(d, cb, false);
     WaterPassProbe(d, cb);
     if (g_ppState.load(std::memory_order_relaxed) && PassProbeDraw(d, cb)) return;
