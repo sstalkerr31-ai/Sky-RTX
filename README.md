@@ -250,6 +250,16 @@ With materials on, ground next to blue rock clearly picks up its colour: about 1
 
 Known limitations: static geometry is assumed not to move; GPU-animated objects (wind, waves) are not reflected in shadows; effects are inserted before the game's tone mapping and bloom; transparency (clouds, water, particles) is not solved; a game update can change shader hashes.
 
+### Game update 0.35.5: current status
+
+Sky 0.35.5 changed the hashes of all shaders, so SkyRT was moved to the new ones (first version, still being polished). Known issues for now:
+
+- Ice meshes (ice objects) have no reflections yet: their shaders are not recognised after the hash change. Ice ground (the surface) is fine.
+- Reflections can occasionally show up in the wrong place.
+- Some other artifacts are possible, especially on water and grass.
+
+This is a fan project made by one person: if something looks off after a game update, it is probably this. Fixes come as updates, and the installer offers them on start.
+
 `DEVICE_LOST` on Alt+Enter has a written but unconfirmed fix.
 
 ## ⚠️ Disclaimer & license
