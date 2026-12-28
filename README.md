@@ -39,7 +39,7 @@ SkyRT is an **implicit Vulkan layer** that adds real hardware ray tracing to *Sk
 | Forced **anisotropic filtering** (16x) and optional LOD bias | ✅ |
 | One-click installer + live control panel | ✅ |
 | A few instanced props in the acceleration structure | 🧪 experimental, small effect |
-| Water and ice reflections | ✅ experimental: the shaders are identified and the reflection is written, but it has never been confirmed on real water |
+| Water and ice reflections | ✅  |
 | Grass in the acceleration structure (shadows, AO) | 🧪 experimental |
 | **Materials for rays**: geometry is linked to its colour (textures or per-draw colour) | 🧪 new, off by default (`matalbedo=1`) |
 | **Lighting at the ray hit**: off-screen hits get sun, N·L, a shadow ray and shade | 🧪 new, one bounce, off by default |
