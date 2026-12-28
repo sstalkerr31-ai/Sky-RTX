@@ -15,6 +15,9 @@ namespace skylevel {
 struct Models {
     std::vector<float> pos;        // xyz per vertex, world space
     std::vector<uint32_t> idx;     // triangles
+    struct Inst { uint32_t v0, vn, i0, in; };   // one placed model: vertex range [v0, v0+vn) in pos, index range [i0, i0+in) in idx
+    std::vector<Inst> insts;
+    std::vector<std::string> instShader;        // shader name of every placed model (same order as insts)
     bool verbose = false;            // tools: list every LevelMesh in `list` (name, shader, flags, LOD0 tris, world bounds)
     std::vector<std::string> list;
     uint32_t placed = 0, skippedShader = 0, skippedHidden = 0, skippedDisabled = 0, skippedBones = 0, missing = 0, broken = 0;
@@ -249,6 +252,7 @@ inline bool LoadModels(const std::wstring& gameRoot, const std::wstring& level, 
         for (float v : xf) if (!(v == v) || v > 1e7f || v < -1e7f) finite = false;
         if (!finite) continue;
         const uint32_t base = (uint32_t)(m.pos.size() / 3);
+        const uint32_t i0 = (uint32_t)m.idx.size();
         const std::vector<float>& p = it->second.pos;
         for (size_t v = 0; v + 2 < p.size(); v += 3) {   // column-major matrix: world = M * (x, y, z, 1)
             const float x = p[v], y = p[v + 1], z = p[v + 2];
@@ -256,6 +260,8 @@ inline bool LoadModels(const std::wstring& gameRoot, const std::wstring& level, 
             for (int a = 0; a < 3; ++a) { m.pos.push_back(w[a]); if (w[a] < m.mn[a]) m.mn[a] = w[a]; if (w[a] > m.mx[a]) m.mx[a] = w[a]; }
         }
         for (uint32_t k : it->second.idx) m.idx.push_back(base + k);
+        m.insts.push_back({base, (uint32_t)(p.size() / 3), i0, (uint32_t)it->second.idx.size()});
+        m.instShader.push_back(shader);
         ++m.placed;
         if (m.idx.size() > 3u * 4000000u) return fail("more than 4 million triangles");
     }

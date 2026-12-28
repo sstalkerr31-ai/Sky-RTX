@@ -5,6 +5,7 @@
 // Format knowledge: Sky-Export-Tool / ThatSkyOldServer SkyBstbake (MIT), see NOTICE. Decoder: meshoptimizer (MIT).
 #pragma once
 #include <windows.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -16,6 +17,7 @@ namespace skylevel {
 struct Terrain {
     uint32_t version = 0;
     std::vector<float> pos;          // xyz per vertex, game space
+    std::vector<float> nrm;          // xyz per vertex: the baked smooth normal (vertex bytes +12..14, snorm8), unit length; 0 = none in the file
     std::vector<uint32_t> color;     // RGBA8 baked vertex colour per vertex
     std::vector<uint32_t> matIds, matWeights;   // per vertex: 4 terrain material ids (bytes) and their weights (bytes, sum 255)
     std::vector<uint32_t> idx;       // triangles of the terrain patches only
@@ -81,11 +83,16 @@ inline bool LoadTerrain(const std::wstring& path, Terrain& t, std::string* err =
     std::vector<uint8_t> vb(size_t(vcount) * 36);
     if (meshopt_decodeVertexBuffer(vb.data(), vcount, 36, g + vbAt, vbSize) != 0) return fail("vertex decode failed");
     t.pos.resize(size_t(vcount) * 3);
+    t.nrm.assign(size_t(vcount) * 3, 0.0f);
     t.color.resize(vcount);
     t.matIds.resize(vcount);
     t.matWeights.resize(vcount);
     for (uint32_t v = 0; v < vcount; ++v) {
         memcpy(&t.pos[size_t(v) * 3], vb.data() + size_t(v) * 36, 12);
+        const int8_t* nb = (const int8_t*)(vb.data() + size_t(v) * 36 + 12);
+        const float nx = nb[0] / 127.0f, ny = nb[1] / 127.0f, nz = nb[2] / 127.0f;
+        const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl > 0.1f) { t.nrm[size_t(v) * 3] = nx / nl; t.nrm[size_t(v) * 3 + 1] = ny / nl; t.nrm[size_t(v) * 3 + 2] = nz / nl; }
         memcpy(&t.matIds[v], vb.data() + size_t(v) * 36 + 16, 4);
         memcpy(&t.matWeights[v], vb.data() + size_t(v) * 36 + 20, 4);
         memcpy(&t.color[v], vb.data() + size_t(v) * 36 + 24, 4);
