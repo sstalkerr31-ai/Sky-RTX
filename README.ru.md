@@ -9,7 +9,14 @@
 SkyRT — это **неявный слой Vulkan**, который добавляет в *Sky: Children of the Light* настоящую аппаратную трассировку лучей **без изменения файлов игры**. Каждый кадр он собирает сцену в структуры ускорения, трассирует лучи по реальной геометрии и подмешивает результат в HDR-изображение игры до постобработки. В комплекте небольшая **панель управления** (установка в один клик, настройки на лету, запуск игры).
 
 ### 🎥 Превью
-<img width="1000" alt="SkyRT: RTX OFF / RTX ON" src="https://github.com/user-attachments/assets/2f8c7eaa-109c-4fa9-b472-e686fc27014d" />
+
+**Деревня Feast: лёд отражает ёлку и дома** (RTX OFF / RTX ON)
+
+<img width="1000" alt="SkyRT: RTX OFF / RTX ON — отражения в льду деревни Feast" src="docs/preview/ice_village_rtx_off_on.jpg" />
+
+**Ночное море: отражения на воде**
+
+<img width="1000" alt="SkyRT: RTX OFF / RTX ON — отражения на ночной воде" src="docs/preview/night_water_rtx_off_on.jpg" />
 
 ---
 

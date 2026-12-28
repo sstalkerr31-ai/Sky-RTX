@@ -9,7 +9,14 @@
 SkyRT is an **implicit Vulkan layer** that adds real hardware ray tracing to *Sky: Children of the Light* **without modifying any game file**. It rebuilds the scene as acceleration structures every frame, traces rays against the real geometry and composites the result into the game's HDR image before post-processing. It comes with a small **control panel** (one-click install, live settings, game launcher).
 
 ### 🎥 Preview
-<img width="1000" alt="SkyRT: RTX OFF / RTX ON" src="https://github.com/user-attachments/assets/2f8c7eaa-109c-4fa9-b472-e686fc27014d" />
+
+**The Feast village: the ice mirrors the tree and the houses** (RTX OFF / RTX ON)
+
+<img width="1000" alt="SkyRT: RTX OFF / RTX ON — ice reflections in the Feast village" src="docs/preview/ice_village_rtx_off_on.jpg" />
+
+**Night sea: water reflections**
+
+<img width="1000" alt="SkyRT: RTX OFF / RTX ON — night water reflections" src="docs/preview/night_water_rtx_off_on.jpg" />
 
 ---
 
