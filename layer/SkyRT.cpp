@@ -36,6 +36,9 @@
 #include <utility>
 #include <vector>
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "../installer/third_party/stb/stb_image_write.h"   // PNG for the Ctrl+F10 ice capture
+
 #include "rt_spv.h"    // SPIR-V of rt.comp (generated): trace pass
 #include "rtfx_spv.h"  // SPIR-V of rt_fx.comp (generated): denoise + composite pass
 #include "rtlight_spv.h"  // SPIR-V of rt_light.comp (generated): emissive light source search (step 21)
@@ -99,6 +102,8 @@ static int g_pathTrace = 0;       // step 25: 'path tracing' / screenshot mode: 
 static int g_grass = 1;           // step 24: grass (non-indexed triangle strips written by the CPU) in the acceleration structure (cfg grass=0/1)
 static bool g_iceOn = true;               // cfg icefx: reflections on ice (level ground whose terrain material is ice)
 static std::string g_iceMats = "22";      // cfg icemats: terrain material ids that are ice (22 = the Valley's rink)
+static std::string g_iceOffLevels = "";   // cfg iceofflevels: levels (comma list) where ice reflections are switched off (default: none - Home's frozen pond is real ice and must reflect)
+static int g_iceDebug = 0;                // cfg icedebug=1 (Ctrl+F7): paint the ice pass's decision and where its reflection ray hit (see the legend in the log)
 static float g_iceF0 = 0.15f, g_iceRefl = 0.5f;   // cfg icef0 / icerefl
 static float g_iceLidGap = 14.0f, g_iceLidW = 1.2f;   // cfg icelid (m the ice ground may lie below an ice lid) / icelidwidth (m a lid must be level, 0 = off)
 static std::string g_snowMats = "35";     // cfg snowmats: terrain material ids that are snow (35 = the Valley's)
@@ -385,6 +390,22 @@ struct GeoS {                // where the ray shaders find the surface of a geom
 };
 static_assert(sizeof(GeoS) == 112, "GeoS is 112 bytes in rt.comp / rt_water.comp");
 static const uint32_t kTexMax = 4096;   // slots of the surface texture table
+// ---- Ctrl+F10 ice capture: one frame's screenshot + per-pixel data for EVERY ice surface in the frame (rt_water.comp -DICE writes 7 words per pixel)
+struct IceCapGeom { std::string shader; uint32_t tris = 0, stride = 0; bool hasXf = false; float x = 0, y = 0, z = 0; };
+struct IceCapInfo {
+    int w = 0, h = 0; uint64_t frame = 0; std::wstring level;
+    float cam[3] = {}, invVP[16] = {}; int flipY = 0; float sun[3] = {};
+    float iceF0 = 0, iceRefl = 0, lidGap = 0, lidW = 0; int iceOn = 0, sparkle = 0, iceDebug = 0, iceOffHere = 0;
+    std::string iceMats, snowMats;
+    std::vector<IceCapGeom> statics;   // by static-cache geometry index (the slot of the capture frame)
+    std::vector<uint32_t> dynPrims;    // by dynamic geometry index (characters / instanced props)
+    std::shared_ptr<skylevel::Terrain> terrain;
+};
+static std::mutex g_iceCapMtx;
+static IceCapInfo g_iceCapInfo;
+static int g_iceCapWait = -1;                    // frames until the buffer is read back (the 16-set ring guarantees the GPU is done with that frame)
+static std::atomic<bool> g_iceCapReq{false};     // Ctrl+F10 pressed: capture the next frame
+static const uint32_t kIceCapWords = 7;          // words per pixel: see ICE_FINISH in rt_water.comp
 struct DeviceData;
 static uint64_t FsOfKey(DeviceData* d, GeoKey k);   // shader of a cached mesh (keyFs is recorded without the matrix)
 struct GeoV {                // where the trace shader finds the vertices of a geometry (std430 in rt.comp); stride 0 = not available
@@ -707,6 +728,8 @@ struct DeviceData {
     std::unordered_map<GeoKey, uint64_t, GeoKeyHash> keyFs;   // keyFsMtx: fragment shader of every cached geometry (castprobe only)
     std::vector<GeoKey> slotKeys[8];                           // cacheMtx: geometry order of every AS slot (castprobe and the guard)
     VkBuffer castBuf = VK_NULL_HANDLE; VkDeviceMemory castMem = VK_NULL_HANDLE; uint32_t* castPtr = nullptr;   // binding 15: shadow-ray hit counts
+    VkBuffer capBuf = VK_NULL_HANDLE, capDummy = VK_NULL_HANDLE; VkDeviceMemory capMem = VK_NULL_HANDLE, capDummyMem = VK_NULL_HANDLE;   // binding 20: ice capture records / a tiny placeholder
+    uint32_t* capPtr = nullptr; size_t capBytes = 0;
     uint64_t castLast = 0;
     bool lvlFailed = false;
     // step 8: trace + composite passes, own result images, per-frame parameter buffers
@@ -2953,7 +2976,7 @@ static bool EnsurePaintResources(DeviceData* d) {
     d->paintTried = true;
     g_stage = "EnsurePaintResources";
 
-    VkDescriptorSetLayoutBinding b[20] = {};
+    VkDescriptorSetLayoutBinding b[21] = {};
     const VkDescriptorType types[17] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -2969,14 +2992,15 @@ static bool EnsurePaintResources(DeviceData* d) {
     b[17].binding = 17; b[17].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; b[17].descriptorCount = d->descIdx ? kTexMax : 1; b[17].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     b[18].binding = 18; b[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[18].descriptorCount = 1; b[18].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     b[19].binding = 19; b[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[19].descriptorCount = 1; b[19].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    VkDescriptorBindingFlags bflags[20] = {};
+    b[20].binding = 20; b[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[20].descriptorCount = 1; b[20].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;   // ice capture records
+    VkDescriptorBindingFlags bflags[21] = {};
     bflags[17] = d->descIdx ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0;
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    bfi.bindingCount = 20;
+    bfi.bindingCount = 21;
     bfi.pBindingFlags = bflags;
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dl.pNext = d->descIdx ? &bfi : nullptr;
-    dl.bindingCount = 20;
+    dl.bindingCount = 21;
     dl.pBindings = b;
     VkResult r = d->CreateDescriptorSetLayout(d->device, &dl, nullptr, &d->paintDsl);
     if (r != VK_SUCCESS) { Logf("!!! rt: descriptor set layout failed (%d)", (int)r); return false; }
@@ -3001,7 +3025,7 @@ static bool EnsurePaintResources(DeviceData* d) {
 
     VkDescriptorPoolSize ps[6] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32 * 10}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32},
                                   {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 * 7}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 * (d->descIdx ? kTexMax : 1)}};
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 * 8}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 * (d->descIdx ? kTexMax : 1)}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 32;   // 16 for the trace ring, 16 for the water pass
     pi.poolSizeCount = 6;
@@ -3132,11 +3156,17 @@ static bool EnsurePaintResources(DeviceData* d) {
             lw.pBufferInfo = &lbi;
             d->UpdateDescriptorSets(d->device, 1, &lw, 0, nullptr);
         }
-        VkDescriptorBufferInfo mbi[6] = {{d->geoMatBuf, 0, VK_WHOLE_SIZE}, {d->matColBuf, 0, VK_WHOLE_SIZE}, {d->geoVBuf, 0, VK_WHOLE_SIZE}, {d->castBuf, 0, VK_WHOLE_SIZE},
-                                         {d->surfBuf, 0, VK_WHOLE_SIZE}, {d->texAliveBuf, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet mw[6] = {};
-        static const uint32_t kBind[6] = {11, 12, 13, 15, 18, 19};
-        for (uint32_t k = 0; k < 6; ++k) {
+        if (!d->capDummy) {   // binding 20 points here until a capture buffer exists
+            VkDeviceAddress da = 0;
+            if (!MakeBufEx(d, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, d->capDummy, d->capDummyMem, da)) {
+                Logf("!!! rt: ice capture dummy buffer failed"); return false;
+            }
+        }
+        VkDescriptorBufferInfo mbi[7] = {{d->geoMatBuf, 0, VK_WHOLE_SIZE}, {d->matColBuf, 0, VK_WHOLE_SIZE}, {d->geoVBuf, 0, VK_WHOLE_SIZE}, {d->castBuf, 0, VK_WHOLE_SIZE},
+                                         {d->surfBuf, 0, VK_WHOLE_SIZE}, {d->texAliveBuf, 0, VK_WHOLE_SIZE}, {d->capDummy, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet mw[7] = {};
+        static const uint32_t kBind[7] = {11, 12, 13, 15, 18, 19, 20};
+        for (uint32_t k = 0; k < 7; ++k) {
             mw[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             mw[k].dstSet = d->paintSets[i];
             mw[k].dstBinding = kBind[k];
@@ -3144,7 +3174,7 @@ static bool EnsurePaintResources(DeviceData* d) {
             mw[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             mw[k].pBufferInfo = &mbi[k];
         }
-        d->UpdateDescriptorSets(d->device, 6, mw, 0, nullptr);
+        d->UpdateDescriptorSets(d->device, 7, mw, 0, nullptr);
     }
 
     d->paintOk = true;
@@ -3318,7 +3348,7 @@ static bool EnsureRtSlots(DeviceData* d) {
             else {
                 VkAccelerationStructureInstanceKHR inst{};
                 inst.transform.matrix[0][0] = inst.transform.matrix[1][1] = inst.transform.matrix[2][2] = 1.0f;
-                inst.mask = 0xFF;
+                inst.mask = 0x01;   // cached geometry: 0x01 / 0xFF rays see it; the ice camera ray (0x02) must see ONLY the level ground
                 inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
                 inst.accelerationStructureReference = sl.blasAddr;
                 memcpy(mp, &inst, sizeof inst);
@@ -4352,6 +4382,8 @@ static void LoadCfg(bool logIt) {  // SkyRT.cfg next to the DLL, re-read while t
         else if (!strcmp(key, "icelid")) g_iceLidGap = (float)std::max(0.0, std::min(60.0, v));
         else if (!strcmp(key, "icelidwidth")) g_iceLidW = (float)std::max(0.0, std::min(5.0, v));
         else if (!strcmp(key, "icemats")) { std::string s = sv; while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back(); g_iceMats = s; }
+        else if (!strcmp(key, "iceofflevels")) { std::string s = sv; while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back(); g_iceOffLevels = s; }
+        else if (!strcmp(key, "icedebug")) g_iceDebug = v != 0.0 ? 1 : 0;
         else if (!strcmp(key, "fps")) { const int fv = v != 0.0 ? 1 : 0; if (fv != g_fpsCfg) { g_fpsCfg = fv; g_fpsOn = fv != 0; } }
         else if (!strcmp(key, "grass")) g_grass = v != 0.0;
         else if (!strcmp(key, "taa")) g_taa = v != 0.0;
@@ -4488,6 +4520,18 @@ static void PollKeys(uint64_t frame) {
         const bool f9 = ctrl && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
         if (f9 && !f9Was) { g_matAlbedo = !g_matAlbedo.load(); Logf("rt: KEY Ctrl+F9 -> material colours %s%s", g_matAlbedo.load() ? "ON" : "off", g_matTrack ? "" : " (no effect: matalbedo=1 must be in SkyRT.cfg when the game starts)"); }
         f9Was = f9;
+    }
+    {   // Ctrl+F7 = ice debug view (pixels coloured by the ice pass's decision and by what the reflection ray hit)
+        static bool f7Was = false;
+        const bool f7 = ctrl && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        if (f7 && !f7Was) { g_iceDebug = !g_iceDebug; Logf("rt: KEY Ctrl+F7 -> ice debug view %s%s", g_iceDebug ? "ON (legend: see the ice debug view line in this log)" : "off", ""); }
+        f7Was = f7;
+    }
+    {   // Ctrl+F10 = ice capture: screenshot + data for every ice surface in the frame (written ~16 frames later)
+        static bool f10Was = false;
+        const bool f10 = ctrl && (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        if (f10 && !f10Was) { g_iceCapReq.store(true); Logf("rt: KEY Ctrl+F10 -> ice capture requested (screenshot + data for all ice surfaces in the frame)"); }
+        f10Was = f10;
     }
     {   // step 25: Ctrl+Backspace = screenshot ('path tracing') mode on/off
         static bool bsWas = false;
@@ -4968,6 +5012,309 @@ static void LevelUpdate(DeviceData* d, VkCommandBuffer cb) {
         d->cacheForce = true;   // the next TLAS takes the ground in
     }
     Logf("level: the ground's BLAS is built: %u triangles, %.2f MB", prims, sz.accelerationStructureSize / 1048576.0);
+}
+
+// ---------------------------------------------------------------- Ctrl+F10 ice capture (rt_water.comp -DICE, binding 20)
+static bool EnsureIceCapBuf(DeviceData* d, uint32_t w, uint32_t h) {   // caller holds d->paintMtx
+    const size_t need = (size_t)w * h * kIceCapWords * sizeof(uint32_t);
+    if (d->capBuf && d->capBytes >= need) return true;
+    if (d->capBuf) {   // a larger frame: replace the old buffer (only called when no capture waits to be read back)
+        d->DestroyBuffer(d->device, d->capBuf, nullptr);
+        d->FreeMemory(d->device, d->capMem, nullptr);
+        d->capBuf = VK_NULL_HANDLE; d->capMem = VK_NULL_HANDLE; d->capPtr = nullptr; d->capBytes = 0;
+    }
+    VkDeviceAddress da = 0;
+    void* p = nullptr;
+    if (!MakeBufEx(d, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, d->capBuf, d->capMem, da) ||
+        d->MapMemory(d->device, d->capMem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) {
+        Logf("!!! ice capture: %.1f MB buffer for %ux%u failed", need / 1048576.0, w, h);
+        d->capBuf = VK_NULL_HANDLE; d->capMem = VK_NULL_HANDLE; d->capPtr = nullptr; d->capBytes = 0;
+        return false;
+    }
+    d->capPtr = (uint32_t*)p;
+    d->capBytes = need;
+    memset(d->capPtr, 0, need);
+    Logf("rt: ice capture buffer: %u x %u pixels, %.1f MB", w, h, need / 1048576.0);
+    return true;
+}
+
+static const char* IceClsName(uint32_t c) {
+    switch (c) {
+        case 0: return "NONE (pass off / no ice table)";
+        case 1: return "SKY (no depth)";
+        case 2: return "MISS (camera ray on the ground found nothing)";
+        case 3: return "NOTGROUND (hit is not the level ground)";
+        case 4: return "SNOW (ground, iceW < 0.3)";
+        case 5: return "STEEP (ground ice, not flat)";
+        case 6: return "OVER_GROUND (drawn mesh, ground nearer than the pixel)";
+        case 7: return "LID_GAP (mesh above ground, ground too far below: icelid)";
+        case 8: return "LID_NOTFLAT (lid candidate, depth normal not flat)";
+        case 9: return "LID_PROBE (lid candidate, level probe failed: icelidwidth)";
+        case 10: return "LID_NOICE (lid over ground that is not ice)";
+        case 11: return "OUTOFRANGE (ground triangle index out of range)";
+        case 12: return "GROUND_ICE (ice ground directly: reflection applied)";
+        case 13: return "LID_ICE (ice lid: reflection applied)";
+    }
+    return "?";
+}
+static const char* IceClsShort(uint32_t c) {
+    switch (c) {
+        case 0: return "NONE"; case 1: return "SKY"; case 2: return "MISS"; case 3: return "NOTGROUND"; case 4: return "SNOW"; case 5: return "STEEP";
+        case 6: return "OVER_GROUND"; case 7: return "LID_GAP"; case 8: return "LID_NOTFLAT"; case 9: return "LID_PROBE"; case 10: return "LID_NOICE";
+        case 11: return "OUTOFRANGE"; case 12: return "GROUND_ICE"; case 13: return "LID_ICE";
+    }
+    return "?";
+}
+static const char* IceHitShort(uint32_t h) {
+    switch (h) {
+        case 0: return "NONE"; case 1: return "GROUND<0.25m"; case 2: return "GROUND<2m"; case 3: return "GROUND"; case 4: return "MODELS";
+        case 5: return "STATIC"; case 6: return "STATIC<0.25m"; case 7: return "DYNAMIC"; case 8: return "DYNAMIC<0.25m";
+        case 9: return "SKY_SCREEN"; case 10: return "SKY_PANO"; case 11: return "SKY_LOW"; case 12: return "SKY_NONE";
+    }
+    return "?";
+}
+static void IceClsColor(uint32_t cls, uint32_t hk, uint32_t flags, uint8_t rgb[3]) {
+    double r = 0.5, g = 0.5, b = 0.5;
+    if (cls == 12 || cls == 13) {
+        switch (hk) {
+            case 1: r = 1.0; g = 0.0; b = 0.0; break;
+            case 2: r = 1.0; g = 0.45; b = 0.0; break;
+            case 3: r = 1.0; g = 0.9; b = 0.0; break;
+            case 4: r = 0.0; g = 0.9; b = 0.0; break;
+            case 5: r = 0.0; g = 0.9; b = 0.9; break;
+            case 6: r = 0.75; g = 1.0; b = 1.0; break;
+            case 7: r = 1.0; g = 0.0; b = 1.0; break;
+            case 8: r = 1.0; g = 0.6; b = 0.8; break;
+            case 9: r = 0.1; g = 0.3; b = 1.0; break;
+            case 10: r = 0.2; g = 0.9; b = 0.5; break;
+            case 11: r = 0.6; g = 0.3; b = 1.0; break;
+            default: r = 1.0; g = 1.0; b = 1.0; break;
+        }
+        if ((flags & 32u) == 0u) { r *= 0.45; g *= 0.45; b *= 0.45; }
+    } else {
+        switch (cls) {
+            case 0: r = 0.05; g = 0.05; b = 0.05; break;
+            case 1: r = 0.02; g = 0.02; b = 0.04; break;
+            case 2: r = 0.15; g = 0.15; b = 0.35; break;
+            case 3: r = 0.45; g = 0.1; b = 0.1; break;
+            case 4: r = 0.1; g = 0.25; b = 0.6; break;
+            case 5: r = 0.1; g = 0.4; b = 0.15; break;
+            case 6: r = 0.2; g = 0.2; b = 0.2; break;
+            case 7: r = 0.45; g = 0.2; b = 0.05; break;
+            case 8: r = 0.55; g = 0.35; b = 0.05; break;
+            case 9: r = 0.7; g = 0.1; b = 0.7; break;
+            case 10: r = 0.0; g = 0.25; b = 0.3; break;
+            case 11: r = 0.5; g = 0.0; b = 0.0; break;
+            default: r = 0.5; g = 0.5; b = 0.5; break;
+        }
+    }
+    rgb[0] = (uint8_t)std::min(255.0, std::max(0.0, r * 255.0 + 0.5));
+    rgb[1] = (uint8_t)std::min(255.0, std::max(0.0, g * 255.0 + 0.5));
+    rgb[2] = (uint8_t)std::min(255.0, std::max(0.0, b * 255.0 + 0.5));
+}
+
+static void IceCapWriteFiles(IceCapInfo ci, std::vector<uint32_t> rec) {
+    const int w = ci.w, h = ci.h;
+    if (w <= 0 || h <= 0 || (size_t)w * h * kIceCapWords > rec.size()) { Logf("!!! ice capture: bad data (%dx%d, %zu words)", w, h, rec.size()); return; }
+    std::string dir(g_logPath[0] ? g_logPath : "SkyRT");
+    const size_t slash = dir.find_last_of("\\/");
+    dir = slash == std::string::npos ? std::string(".") : dir.substr(0, slash);
+    dir += "\\captures";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    SYSTEMTIME st; GetLocalTime(&st);
+    char base[96];
+    snprintf(base, sizeof base, "icecap_%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    char fFrame[512], fClass[512], fReport[512];
+    snprintf(fFrame, sizeof fFrame, "%s\\%s_frame.png", dir.c_str(), base);
+    snprintf(fClass, sizeof fClass, "%s\\%s_classes.png", dir.c_str(), base);
+    snprintf(fReport, sizeof fReport, "%s\\%s_report.txt", dir.c_str(), base);
+
+    std::vector<uint8_t> frame((size_t)w * h * 3), cmap((size_t)w * h * 3);
+    uint64_t nCls[16] = {}, nHit[16] = {}, nKind[5] = {}, nFlags[256] = {};
+    struct Grp {
+        uint64_t pix = 0, accG = 0, accL = 0, samePrim = 0, offScr = 0, onScr = 0;
+        uint64_t cls[16] = {}, hit[16] = {};
+        double sumIceW = 0; uint32_t minIceW = 255, maxIceW = 0, minNy = 255, maxNy = 0;
+        int sx = -1, sy = -1; float sp[3] = {}; double sumGap = 0; uint32_t gaps = 0;
+    };
+    std::unordered_map<uint64_t, Grp> meshGrp;     // key = kind << 32 | geom  (drawn mesh above the ground or on it)
+    std::unordered_map<uint32_t, Grp> groundGrp;   // key = iceW8/16 << 8 | snowW8/16 ; flat bit 0x8000... use 32-bit: ice bucket<<16 | snow bucket<<8 | flat<<7 | accepted
+    auto worldOf = [&](int px, int py, float distM, float out[3]) {
+        float ndc[2] = {((float)px + 0.5f) / (float)w * 2.0f - 1.0f, ((float)py + 0.5f) / (float)h * 2.0f - 1.0f};
+        if (ci.flipY) ndc[1] = -ndc[1];
+        const float vz = 1e-4f;
+        float p[4];
+        for (int rr = 0; rr < 4; ++rr) p[rr] = ci.invVP[0 * 4 + rr] * ndc[0] + ci.invVP[1 * 4 + rr] * ndc[1] + ci.invVP[2 * 4 + rr] * vz + ci.invVP[3 * 4 + rr];
+        if (fabsf(p[3]) < 1e-12f) { out[0] = out[1] = out[2] = 0; return; }
+        float wx = p[0] / p[3] - ci.cam[0], wy = p[1] / p[3] - ci.cam[1], wz = p[2] / p[3] - ci.cam[2];
+        float l = sqrtf(wx * wx + wy * wy + wz * wz);
+        if (l < 1e-9f) { out[0] = ci.cam[0]; out[1] = ci.cam[1]; out[2] = ci.cam[2]; return; }
+        out[0] = ci.cam[0] + wx / l * distM; out[1] = ci.cam[1] + wy / l * distM; out[2] = ci.cam[2] + wz / l * distM;
+    };
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint32_t* r = &rec[((size_t)y * w + x) * kIceCapWords];
+            const uint32_t w0 = r[0], w1 = r[1];
+            const uint32_t cls = w0 & 255u, hk = (w0 >> 8) & 255u, flags = (w0 >> 16) & 255u, kind = (w0 >> 24) & 255u;
+            const uint32_t geom = w1 & 0xFFFFu;
+            const uint32_t iceW8 = r[4] & 255u, snowW8 = (r[4] >> 8) & 255u, ny8 = (r[4] >> 16) & 255u;
+            const uint32_t gapQ = r[5] & 255u;
+            const uint32_t rgba = r[6];
+            size_t o = ((size_t)y * w + x) * 3;
+            frame[o] = (uint8_t)(rgba & 255u); frame[o + 1] = (uint8_t)((rgba >> 8) & 255u); frame[o + 2] = (uint8_t)((rgba >> 16) & 255u);
+            uint8_t cc[3];
+            IceClsColor(cls, hk, flags, cc);
+            cmap[o] = cc[0]; cmap[o + 1] = cc[1]; cmap[o + 2] = cc[2];
+            if (cls < 16) ++nCls[cls];
+            if (hk < 16) ++nHit[hk];
+            if (kind < 5) ++nKind[kind];
+            ++nFlags[flags];
+            const bool acc = (cls == 12 || cls == 13);
+            if (kind == 0) continue;   // sky or no drawn surface matched
+            if (kind == 1) {           // level ground (direct ice or snow): group by the material of the triangle under the pixel
+                uint32_t key = ((iceW8 >> 4) << 16) | ((snowW8 >> 4) << 8) | (ny8 >= 204 ? 0x80u : 0u);
+                Grp& g = groundGrp[key];
+                if (g.sx < 0) { g.sx = x; g.sy = y; worldOf(x, y, std::min(127.5f, 0.5f * (r[4] >> 24)), g.sp); }
+                ++g.pix; if (cls == 12) ++g.accG; if (cls == 13) ++g.accL;
+                if (cls < 16) ++g.cls[cls]; if (hk < 16) ++g.hit[hk];
+                g.sumIceW += iceW8 / 255.0; g.minIceW = std::min(g.minIceW, iceW8); g.maxIceW = std::max(g.maxIceW, iceW8);
+                g.minNy = std::min(g.minNy, ny8); g.maxNy = std::max(g.maxNy, ny8);
+                if (flags & 64u) ++g.samePrim; if (flags & 32u) ++g.onScr; else if (acc) ++g.offScr;
+            } else {                   // a mesh drawn at the pixel: static cache / dynamic / level models
+                Grp& g = meshGrp[((uint64_t)kind << 32) | geom];   // kind 2 static cache, 3 dynamic, 4 level models
+                if (g.sx < 0) { g.sx = x; g.sy = y; worldOf(x, y, std::min(127.5f, 0.5f * (r[4] >> 24)), g.sp); }
+                ++g.pix; if (cls == 12) ++g.accG; if (cls == 13) ++g.accL;
+                if (cls < 16) ++g.cls[cls]; if (hk < 16) ++g.hit[hk];
+                g.sumIceW += iceW8 / 255.0; g.minIceW = std::min(g.minIceW, iceW8); g.maxIceW = std::max(g.maxIceW, iceW8);
+                g.minNy = std::min(g.minNy, ny8); g.maxNy = std::max(g.maxNy, ny8);
+                g.sumGap += gapQ / 10.0; ++g.gaps;
+                if (flags & 64u) ++g.samePrim; if (flags & 32u) ++g.onScr; else if (acc) ++g.offScr;
+            }
+        }
+    }
+    stbi_write_png(fFrame, w, h, 3, frame.data(), w * 3);
+    stbi_write_png(fClass, w, h, 3, cmap.data(), w * 3);
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, fReport, "w") == 0 && f) {
+        const char* lvl = "?";
+        std::string lv; for (wchar_t c : ci.level) lv += (c < 128 ? (char)c : '?');
+        if (!ci.level.empty()) lvl = lv.c_str();
+        fprintf(f, "SkyRT ice capture (Ctrl+F10)\n");
+        fprintf(f, "level: %s   frame: %llu   resolution: %d x %d\n", lvl, (unsigned long long)ci.frame, w, h);
+        fprintf(f, "camera: %.3f %.3f %.3f  flipY=%d   sun: %.3f %.3f %.3f\n", (double)ci.cam[0], (double)ci.cam[1], (double)ci.cam[2], ci.flipY, (double)ci.sun[0], (double)ci.sun[1], (double)ci.sun[2]);
+        fprintf(f, "cfg: icefx=%d sparkle=%d icef0=%.3f icerefl=%.3f icelid=%.2f icelidwidth=%.2f icemats=%s snowmats=%s icedebug=%d iceofflevels-here=%d\n",
+                ci.iceOn, ci.sparkle, (double)ci.iceF0, (double)ci.iceRefl, (double)ci.lidGap, (double)ci.lidW, ci.iceMats.c_str(), ci.snowMats.c_str(), ci.iceDebug, ci.iceOffHere);
+        fprintf(f, "\nPIXELS BY ICE-PASS DECISION (class):\n");
+        for (uint32_t c = 0; c < 14; ++c) if (nCls[c]) fprintf(f, "  %-3u %-58s %10llu  (%.2f%%)\n", c, IceClsName(c), (unsigned long long)nCls[c], 100.0 * nCls[c] / ((double)w * h));
+        fprintf(f, "\nREFLECTION RAY HIT (pixels where a reflection was applied: class 12 + 13 = %llu):\n", (unsigned long long)(nCls[12] + nCls[13]));
+        for (uint32_t k = 0; k < 13; ++k) if (nHit[k]) fprintf(f, "  %-3u %-58s %10llu\n", k, IceHitShort(k), (unsigned long long)nHit[k]);
+        fprintf(f, "\nDRAWN SURFACE KIND (what the ray scene has at the pixel): 0 none/sky %llu | 1 level ground %llu | 2 cached mesh %llu | 3 dynamic (characters, instanced props) %llu | 4 level model %llu\n",
+                (unsigned long long)nKind[0], (unsigned long long)nKind[1], (unsigned long long)nKind[2], (unsigned long long)nKind[3], (unsigned long long)nKind[4]);
+        fprintf(f, "FLAGS: bit0 onGround, bit1 lid, bit2 gap ok, bit3 depth normal flat, bit4 probe ok, bit5 hit on screen, bit6 reflection hit the same ground triangle\n");
+        for (int fl = 0; fl < 128; ++fl) if (nFlags[fl] && (fl & ~127) == 0) fprintf(f, "  flags %3d (0x%02x): %10llu\n", fl, fl, (unsigned long long)nFlags[fl]);
+
+        // ---- meshes drawn in the frame: every cached mesh, dynamic mesh and level model (with ice decisions and reflection hits)
+        struct Row { uint64_t key; Grp g; };
+        std::vector<Row> rows;
+        for (auto& kv : meshGrp) rows.push_back({kv.first, kv.second});
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.g.pix > b.g.pix; });
+        fprintf(f, "\nDRAWN MESHES IN THE FRAME (%zu, by pixels; these are the meshes the game drew - an ice reflection on one of them is a lid candidate or a bug):\n", rows.size());
+        for (auto& rw : rows) {
+            const Grp& g = rw.g;
+            const uint32_t k2 = (uint32_t)(rw.key >> 32), geom = (uint32_t)(rw.key & 0xFFFFFFFFu);
+            char who[256];
+            if (k2 == 2) {
+                const IceCapGeom* gg = geom < ci.statics.size() ? &ci.statics[geom] : nullptr;
+                if (gg) snprintf(who, sizeof who, "static cache geom %u: %s, %u tris, stride %u%s at %.1f %.1f %.1f", geom, gg->shader.c_str(), gg->tris, gg->stride, gg->hasXf ? "" : " (no matrix)", gg->x, gg->y, gg->z);
+                else snprintf(who, sizeof who, "static cache geom %u", geom);
+            } else if (k2 == 3) {
+                if (geom < ci.dynPrims.size()) snprintf(who, sizeof who, "dynamic geom %u (%u tris: character / instanced prop)", geom, ci.dynPrims[geom]);
+                else snprintf(who, sizeof who, "dynamic geom %u", geom);
+            } else snprintf(who, sizeof who, "level model geom %u", geom);
+            fprintf(f, "\n%s\n  pixels %llu | ice accepted: ground %llu, lid %llu | reflection hit same ground triangle %llu, on screen %llu, off screen %llu\n",
+                    who, (unsigned long long)g.pix, (unsigned long long)g.accG, (unsigned long long)g.accL, (unsigned long long)g.samePrim, (unsigned long long)g.onScr, (unsigned long long)g.offScr);
+            fprintf(f, "  first pixel (%d,%d) world %.2f %.2f %.2f | iceW of the ground below/there avg %.2f [%u..%u], |normal.y| %u..%u, gap to ground avg %.2f m\n",
+                    g.sx, g.sy, (double)g.sp[0], (double)g.sp[1], (double)g.sp[2], g.pix ? g.sumIceW / g.pix : 0.0, g.minIceW, g.maxIceW, g.minNy, g.maxNy, g.gaps ? g.sumGap / g.gaps : 0.0);
+            fprintf(f, "  where the ice test stopped:");
+            bool any = false;
+            for (uint32_t c = 0; c < 14; ++c) if (g.cls[c]) { fprintf(f, " %s=%llu", IceClsShort(c), (unsigned long long)g.cls[c]); any = true; }
+            if (!any) fprintf(f, " -");
+            fprintf(f, "\n  reflection hit:");
+            any = false;
+            for (uint32_t k = 0; k < 13; ++k) if (g.hit[k]) { fprintf(f, " %s=%llu", IceHitShort(k), (unsigned long long)g.hit[k]); any = true; }
+            if (!any) fprintf(f, " -");
+            fprintf(f, "\n");
+        }
+
+        // ---- level ground by material signature
+        rows.clear();
+        std::vector<std::pair<uint32_t, Grp>> grows;
+        for (auto& kv : groundGrp) grows.push_back(kv);
+        std::sort(grows.begin(), grows.end(), [](const std::pair<uint32_t, Grp>& a, const std::pair<uint32_t, Grp>& b) { return a.second.pix > b.second.pix; });
+        fprintf(f, "\nLEVEL GROUND IN THE FRAME by material (iceW and snowW buckets of 1/16, flat = |normal.y| >= 0.8):\n");
+        for (auto& kv : grows) {
+            const Grp& g = kv.second;
+            const uint32_t key = kv.first;
+            const uint32_t ib = (key >> 16) & 255u, sb = (key >> 8) & 255u;
+            const bool flat = (key & 0x80u) != 0u;
+            fprintf(f, "\n  ground iceW %.2f..%.2f snowW %.2f..%.2f %s: pixels %llu | accepted ground %llu, lid %llu\n", ib / 16.0, (ib + 1) / 16.0, sb / 16.0, (sb + 1) / 16.0,
+                    flat ? "flat" : "STEEP", (unsigned long long)g.pix, (unsigned long long)g.accG, (unsigned long long)g.accL);
+            fprintf(f, "    first pixel (%d,%d) world %.2f %.2f %.2f | iceW avg %.2f [%u..%u] |normal.y| %u..%u\n", g.sx, g.sy, (double)g.sp[0], (double)g.sp[1], (double)g.sp[2],
+                    g.pix ? g.sumIceW / g.pix : 0.0, g.minIceW, g.maxIceW, g.minNy, g.maxNy);
+            fprintf(f, "    where the ice test stopped:");
+            bool any = false;
+            for (uint32_t c = 0; c < 14; ++c) if (g.cls[c]) { fprintf(f, " %s=%llu", IceClsShort(c), (unsigned long long)g.cls[c]); any = true; }
+            if (!any) fprintf(f, " -");
+            fprintf(f, "\n    reflection hit:");
+            any = false;
+            for (uint32_t k = 0; k < 13; ++k) if (g.hit[k]) { fprintf(f, " %s=%llu", IceHitShort(k), (unsigned long long)g.hit[k]); any = true; }
+            if (!any) fprintf(f, " -");
+            fprintf(f, "\n");
+        }
+
+        // ---- ground triangles with the most accepted ice pixels: raw terrain material ids/weights
+        if (ci.terrain && !ci.terrain->matIds.empty()) {
+            struct Tr { uint64_t pix = 0, n = 0; };
+            std::unordered_map<uint32_t, Tr> tris;
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                const uint32_t* r = &rec[((size_t)y * w + x) * kIceCapWords];
+                const uint32_t cls = r[0] & 255u, kind = (r[0] >> 24) & 255u;
+                if (cls != 12 && cls != 13) continue;
+                if (kind != 1) continue;
+                ++tris[r[3]].pix;
+            }
+            std::vector<std::pair<uint32_t, Tr>> tv(tris.begin(), tris.end());
+            std::sort(tv.begin(), tv.end(), [](const std::pair<uint32_t, Tr>& a, const std::pair<uint32_t, Tr>& b) { return a.second.pix > b.second.pix; });
+            const skylevel::Terrain& T = *ci.terrain;
+            fprintf(f, "\nGROUND TRIANGLES with ice reflections applied (top 15 of %zu; raw vertex materials of the terrain file):\n", tv.size());
+            for (size_t i = 0; i < tv.size() && i < 15; ++i) {
+                const uint32_t tr = tv[i].first;
+                if ((size_t)tr * 3 + 2 >= T.idx.size()) continue;
+                fprintf(f, "  tri %u: %llu px |", tr, (unsigned long long)tv[i].second.pix);
+                for (int k = 0; k < 3; ++k) {
+                    const uint32_t v = T.idx[(size_t)tr * 3 + k];
+                    const uint32_t ids = T.matIds[v], ws = T.matWeights[v];
+                    fprintf(f, " v%d[%u:%u %u:%u %u:%u %u:%u]", k, ids & 255, ws & 255, (ids >> 8) & 255, (ws >> 8) & 255, (ids >> 16) & 255, (ws >> 16) & 255, ids >> 24, ws >> 24);
+                }
+                const float* a = &T.pos[(size_t)T.idx[(size_t)tr * 3] * 3];
+                fprintf(f, " at %.1f %.1f %.1f\n", (double)a[0], (double)a[1], (double)a[2]);
+            }
+        }
+
+        // ---- legend
+        fprintf(f, "\nLEGEND (classes.png colours; the same colours as the Ctrl+F7 / icedebug=1 view):\n");
+        fprintf(f, "  non-accepted pixels: cls 0 #0d0d0d | 1 SKY #05050a | 2 MISS #262659 | 3 NOTGROUND #731a1a | 4 SNOW #1a4099 | 5 STEEP #1a6626 | 6 OVER_GROUND #333333\n");
+        fprintf(f, "                       7 LID_GAP #73330d | 8 LID_NOTFLAT #8c590d | 9 LID_PROBE #b31ab3 | 10 LID_NOICE #00404d | 11 OUTOFRANGE #800000\n");
+        fprintf(f, "  accepted pixels (cls 12 GROUND_ICE, 13 LID_ICE) by the reflection ray hit (full colour = on screen, 0.45x = off screen stand-in):\n");
+        fprintf(f, "    GROUND<0.25m red | GROUND<2m orange | GROUND yellow | MODELS green | STATIC cyan | STATIC<0.25m pale cyan | DYNAMIC magenta | DYNAMIC<0.25m pink\n");
+        fprintf(f, "    SKY_SCREEN blue | SKY_PANO green-cyan | SKY_LOW violet | SKY_NONE white\n");
+        fclose(f);
+    }
+    Logf("rt: ice capture saved: %s | %s | %s", fFrame, fClass, fReport);
+    Logf("rt: ice capture summary: %dx%d, level %ls | accepted: ground %llu, lid %llu | top classes: SNOW %llu, LID_PROBE %llu, LID_NOTFLAT %llu, LID_GAP %llu, OVER_GROUND %llu, MISS %llu, NOTGROUND %llu, STEEP %llu, LID_NOICE %llu",
+         w, h, ci.level.c_str(), (unsigned long long)nCls[12], (unsigned long long)nCls[13], (unsigned long long)nCls[4], (unsigned long long)nCls[9], (unsigned long long)nCls[8],
+         (unsigned long long)nCls[7], (unsigned long long)nCls[6], (unsigned long long)nCls[2], (unsigned long long)nCls[3], (unsigned long long)nCls[5], (unsigned long long)nCls[10]);
 }
 
 static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::MainCb& m) {
@@ -5582,7 +5929,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                 VkAccelerationStructureInstanceKHR li{};
                 li.transform.matrix[0][0] = li.transform.matrix[1][1] = li.transform.matrix[2][2] = 1.0f;
                 li.instanceCustomIndex = (uint32_t)(e + 1);
-                li.mask = e == 0 ? 0x02 : 0x04;   // every other ray uses 0xFF and still sees them; the ice test uses 0x02 to see only the ground
+                li.mask = e == 0 ? 0x02 : 0x04;   // bit 0: cached / dynamic geometry, bit 1: level ground (the ice camera ray uses 0x02 and sees only it), bit 2: level models; 0xFF rays see all
                 li.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
                 li.accelerationStructureReference = extra[e];
                 memcpy((uint8_t*)slot->instPtr + sizeof li * trange.primitiveCount, &li, sizeof li);
@@ -5681,7 +6028,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                 VkAccelerationStructureInstanceKHR inst[4] = {};
                 for (int k = 0; k < 4; ++k) {
                     inst[k].transform.matrix[0][0] = inst[k].transform.matrix[1][1] = inst[k].transform.matrix[2][2] = 1.0f;
-                    inst[k].mask = 0xFF;
+                    inst[k].mask = 0x01;   // cached geometry and characters: NOT matched by the ice camera ray (0x02 = level ground only)
                     inst[k].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
                 }
                 inst[0].accelerationStructureReference = slot->blasAddr;
@@ -5829,13 +6176,78 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             memcpy(par->rockCol, g_rockCol, sizeof g_rockCol);
         }
         par->wat[0] = g_waterF0; par->wat[1] = (float)g_waterDebug; par->wat[2] = g_iceF0; par->wat[3] = g_iceRefl;
+        bool iceOffHere = false;   // this level is listed in cfg iceofflevels (default: empty - Home's frozen pond is real ice and reflects)
+        if (!g_iceOffLevels.empty()) {
+            std::lock_guard<std::mutex> ll(g_level.mtx);
+            for (size_t a = 0; a <= g_iceOffLevels.size();) {
+                size_t b = g_iceOffLevels.find(',', a);
+                if (b == std::string::npos) b = g_iceOffLevels.size();
+                const std::string nm = g_iceOffLevels.substr(a, b - a);
+                if (!nm.empty() && g_level.name == std::wstring(nm.begin(), nm.end())) iceOffHere = true;
+                a = b + 1;
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(d->cacheMtx);
             const VkDeviceAddress ia = d->lvl.blasAddr ? d->lvl.iceAddr : 0;
             par->ice[0] = (uint32_t)ia; par->ice[1] = (uint32_t)(ia >> 32); par->ice[2] = ia ? (uint32_t)d->lvl.tris : 0u;
-            par->ice[3] = ia ? ((g_iceOn && d->lvl.hasIce) ? 1u : 0u) | ((g_sparkle > 0.0f && d->lvl.hasSnow) ? 2u : 0u) : 0u;
+            par->ice[3] = ia ? ((g_iceOn && !iceOffHere && d->lvl.hasIce) ? 1u : 0u) | ((g_sparkle > 0.0f && d->lvl.hasSnow) ? 2u : 0u) : 0u;
         }
         par->spark[0] = g_sparkle; par->spark[1] = g_sparkDens; par->spark[2] = 0.025f; par->spark[3] = g_iceLidGap;   // .w: the ice pass reads the lid gap here
+        // ice debug view (Ctrl+F7 / icedebug=1: bit 3) and capture (Ctrl+F10: bit 2, records written by the ice shader this frame)
+        if (g_iceDebug) {
+            static bool dbgLogged = false;
+            if (!dbgLogged) {
+                dbgLogged = true;
+                Logf("rt: ice debug view ON: dark=not processed, near-black=sky, blue-gray=MISS, steel blue=SNOW, dark green=STEEP, gray=mesh over nearer ground, brown=LID_GAP, ochre=LID_NOTFLAT, purple=LID_PROBE, teal=LID_NOICE");
+                Logf("rt: ice debug view (accepted ice pixels, coloured by where the reflection ray hit; dark = off-screen stand-in): red=ground<0.25m, orange=ground<2m, yellow=ground, green=level models, cyan=cached mesh, pale cyan=cached mesh<0.25m, magenta=dynamic, pink=dynamic<0.25m, blue/teal-cyan/violet/white=sky screen/panorama/lowered/none");
+            }
+            par->ice[3] |= 8u;
+        }
+        if (g_iceCapReq.exchange(false)) {
+            if (d->icePipe && par->ice[2] > 0u && g_iceCapWait < 0) {
+                bool okBuf = false;
+                { std::lock_guard<std::mutex> lk(d->paintMtx); okBuf = EnsureIceCapBuf(d, m.w, m.h); }
+                if (okBuf) {
+                    par->ice[3] |= 4u;
+                    std::lock_guard<std::mutex> lk(g_iceCapMtx);
+                    IceCapInfo& ci = g_iceCapInfo;
+                    ci = IceCapInfo{};
+                    ci.w = (int)m.w; ci.h = (int)m.h; ci.frame = d->frames.load();
+                    {
+                        std::lock_guard<std::mutex> l2(g_level.mtx);
+                        ci.level = g_level.name; ci.terrain = g_level.terrain;
+                    }
+                    memcpy(ci.cam, cam, sizeof ci.cam); memcpy(ci.invVP, inv, sizeof ci.invVP); ci.flipY = g_flipY ? 1 : 0;
+                    memcpy(ci.sun, sunv, sizeof ci.sun);
+                    ci.iceF0 = g_iceF0; ci.iceRefl = g_iceRefl; ci.lidGap = g_iceLidGap; ci.lidW = g_iceLidW;
+                    ci.iceOn = (g_iceOn && !iceOffHere) ? 1 : 0; ci.sparkle = g_sparkle > 0.0f ? 1 : 0; ci.iceDebug = g_iceDebug; ci.iceOffHere = iceOffHere ? 1 : 0;
+                    ci.iceMats = g_iceMats; ci.snowMats = g_snowMats;
+                    {
+                        std::lock_guard<std::mutex> lk2(d->cacheMtx);
+                        if (d->rtCur >= 0) {
+                            const std::vector<GeoKey>& keys = d->slotKeys[d->rtCur];
+                            ci.statics.resize(keys.size());
+                            for (size_t g = 0; g < keys.size(); ++g) {
+                                IceCapGeom& q = ci.statics[g];
+                                const uint64_t fs = FsOfKey(d, keys[g]);
+                                q.shader = fs ? FsName(fs) : "?";
+                                q.tris = keys[g].count / 3; q.stride = keys[g].stride;
+                                auto it = d->geoCache.find(keys[g]);
+                                if (it != d->geoCache.end() && it->second.hasXf) { q.hasXf = true; q.x = it->second.xf.matrix[0][3]; q.y = it->second.xf.matrix[1][3]; q.z = it->second.xf.matrix[2][3]; }
+                            }
+                        }
+                    }
+                    ci.dynPrims.clear();
+                    for (size_t i = 0; i < fg.dynGeoms.size() && i < fg.dynRanges.size(); ++i) ci.dynPrims.push_back(fg.dynRanges[i].primitiveCount);
+                    g_iceCapWait = 16;
+                    Logf("rt: ice capture: frame recorded at %ux%u, level %ls, ice table %u tris, icefx=%d, iceofflevels-here=%d, icelid=%.1f, icelidwidth=%.1f - files in %d frames",
+                         m.w, m.h, ci.level.c_str(), par->ice[2], ci.iceOn, ci.iceOffHere, (double)g_iceLidGap, (double)g_iceLidW, g_iceCapWait);
+                }
+            } else {
+                Logf("ice capture: nothing captured (ice pass %s, ice table %u triangles, capture already in progress=%d)", d->icePipe ? "ready" : "unavailable", par->ice[2], g_iceCapWait >= 0 ? 1 : 0);
+            }
+        }
         static std::atomic<uint64_t> cn{0};
         if (matOn && cn.fetch_add(1) % 1800 == 0) Logf("rt: hit lighting: sun colour %.3f %.3f %.3f, shade %.3f %.3f %.3f, sky %.3f %.3f %.3f (%s), vertex reads %s", (double)sc[0], (double)sc[1], (double)sc[2], (double)ac[0], (double)ac[1], (double)ac[2], (double)kc[0], (double)kc[1], (double)kc[2], ok ? "read" : "NOT readable", par->mat[3] ? "on" : "off");
     }
@@ -5885,21 +6297,22 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
         ii[7].imageView = taaOn ? d->hView[2 + hp] : shV;  ii[7].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ii[8].imageView = d->cpView ? d->cpView : giV; ii[8].imageLayout = VK_IMAGE_LAYOUT_GENERAL;   // the frame copy (a dummy without it)
         VkDescriptorImageInfo domeI{VK_NULL_HANDLE, d->domeView ? d->domeView : giV, VK_IMAGE_LAYOUT_GENERAL};   // the sky panorama (a dummy without it)
-        VkWriteDescriptorSet w[11] = {};
-        const uint32_t bind[11] = {0, 1, 3, 4, 6, 7, 8, 9, 14, 2, 16};
-        const VkDescriptorType wt[11] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VkDescriptorBufferInfo capBi{d->capBuf ? d->capBuf : d->capDummy, 0, VK_WHOLE_SIZE};   // the ice capture records (binding 20)
+        VkWriteDescriptorSet w[12] = {};
+        const uint32_t bind[12] = {0, 1, 3, 4, 6, 7, 8, 9, 14, 2, 16, 20};
+        const VkDescriptorType wt[12] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-        for (int i = 0; i < 11; ++i) {
+                                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        for (int i = 0; i < 12; ++i) {
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = set;
             w[i].dstBinding = bind[i];
             w[i].descriptorCount = 1;
             w[i].descriptorType = wt[i];
-            if (i < 9) w[i].pImageInfo = &ii[i]; else if (i == 9) w[i].pNext = &asw; else w[i].pImageInfo = &domeI;
+            if (i < 9) w[i].pImageInfo = &ii[i]; else if (i == 9) w[i].pNext = &asw; else if (i == 10) w[i].pImageInfo = &domeI; else w[i].pBufferInfo = &capBi;
         }
-        d->UpdateDescriptorSets(d->device, 11, w, 0, nullptr);
+        d->UpdateDescriptorSets(d->device, 12, w, 0, nullptr);
     }
 
     // the render pass left the color image in SHADER_READ_ONLY and the depth image in GENERAL (see the log)
@@ -6123,7 +6536,18 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
              cam[1], cam[2], (void*)ubo.buf, (unsigned long long)ubo.off, haveUboBound ? "bound in the main pass" : "fallback cand 0",
              g_sunAz, g_sunEl, (double)g_strength, g_view, g_flipY ? 1 : 0);
         DumpUnitVectors(d, ubo);
-        Logf("rt: controls: Ctrl+Home = ray tracing on/off, Ctrl+End = shader census (debug); everything else in SkyRT.cfg next to the DLL (applied live)");
+        Logf("rt: controls: Ctrl+Home = ray tracing on/off, Ctrl+End = shader census, Ctrl+F7 = ice debug view, Ctrl+F10 = ice capture (screenshot + all ice surfaces); everything else in SkyRT.cfg next to the DLL (applied live)");
+    }
+    // ---- Ctrl+F10 ice capture: the records were written by the ice pass ~16 submissions ago; copy them and save the files on a worker thread
+    if (g_iceCapWait >= 0 && --g_iceCapWait == 0) {
+        g_iceCapWait = -1;
+        IceCapInfo ci;
+        { std::lock_guard<std::mutex> lk(g_iceCapMtx); ci = g_iceCapInfo; }
+        const size_t words = (size_t)ci.w * ci.h * kIceCapWords;
+        std::vector<uint32_t> rec;
+        { std::lock_guard<std::mutex> lk(d->paintMtx); if (d->capPtr && d->capBytes >= words * sizeof(uint32_t)) rec.assign(d->capPtr, d->capPtr + words); }
+        if (rec.empty()) Logf("!!! ice capture: buffer is gone or too small (%u x %u)", ci.w, ci.h);
+        else std::thread([ci, rec]() { IceCapWriteFiles(ci, rec); }).detach();
     }
 }
 

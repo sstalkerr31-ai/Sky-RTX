@@ -119,7 +119,10 @@ Everything the panel changes lives in `%LOCALAPPDATA%\SkyRT\SkyRT.cfg` (plain `k
 | `texprobe` | 0/1 | Log only: which textures every shader pair samples. Set before the game starts |
 | `waterfx` · `waterrefl` · `glint` | 0/1 · strength · 0/1 | Experimental water: reflections on/off (needs a game restart), reflection strength, sun glints |
 | `waterf0` | 0..1 | How mirror-like the water is looking straight down (real water 0.02, default 0.25) |
-| `icefx` · `icerefl` · `icef0` · `icemats` | 0/1 · strength · 0..1 · ids | Reflections on ice: the level ground whose terrain material is ice (`icemats`, 22 = the Valley rink) and flat slabs right above it |
+| `icefx` · `icerefl` · `icef0` · `icemats` | 0/1 · strength · 0..1 · ids | Reflections on ice: the level ground whose terrain material is ice (`icemats`, 22 = the Valley rink, the frozen pond in Home) and flat slabs right above it (MeshShSl `Cube` lids over pits) |
+| `icelid` · `icelidwidth` | metres · metres | How far below a lid the ice ground may lie (default 14) and how level the lid must be around a pixel (default 1.2, 0 = off). Large `icelidwidth` values cut the rims of real slabs |
+| `iceofflevels` | level list | Comma list of levels where ice reflections are off (default empty - Home's pond reflects) |
+| `icedebug` | 0/1 | Paint pixels by the ice pass's decision and by where its reflection ray hit (legend in the log and in the capture report). Ctrl+F7 toggles it live |
 | `aniso` · `lodbias` | 0–16 · −2…1 | Anisotropic filtering, texture sharpness shift (**applied on the next game start**) |
 | `autosun` · `az` · `el` | 0/1 · 0–360° · 1–89° | Take the sun from the game, or set it manually |
 | `view` | 0–10 | Debug views. 0 = normal, 5 = bounce light only, 8 = material colour of every pixel (black = no material), 9 = bounce light with every ray that uses a material painted red, 10 = baked light read from the vertices (black = no vertex data) |
@@ -137,6 +140,8 @@ More rays = less noise, more GPU work. Sky is usually CPU-bound, so the GPU norm
 | **Ctrl+Up / Ctrl+Down** | Bounces +1 / -1 (1..8) in deep mode |
 | **Ctrl+Backspace** | Screenshot mode on/off: 4x rays, long accumulation. Stand still for a clean picture |
 | **Ctrl+F9** | Materials on/off. Needs `matalbedo=1` when the game starts. The effect can be subtle: stand still and compare two screenshots |
+| **Ctrl+F7** | Ice debug view: every pixel coloured by the ice pass's decision and by where its reflection ray hit (also `icedebug=1`) |
+| **Ctrl+F10** | Ice capture: one press saves `*_frame.png` (the frame), `*_classes.png` (decision map) and `*_report.txt` (every ice surface in the frame: mesh, material, where the pass rejected the pixel, where the reflection ray hit) into `captures` next to the log |
 
 If the picture looks strange, set `view=0`.
 
