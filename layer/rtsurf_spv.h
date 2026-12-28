@@ -1,4 +1,4 @@
-// generated from rt_water.comp with glslang -V --target-env vulkan1.2 (SPIR-V, 13021 words)
+// generated from rt_water.comp -DSURF with glslang -V --target-env vulkan1.2 (SPIR-V, 13021 words)
 #pragma once
 #include <cstdint>
 static const uint32_t kRtSurfSpv[] = {

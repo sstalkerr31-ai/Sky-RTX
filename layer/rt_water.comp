@@ -342,12 +342,28 @@ void main() {
     bool onGround = abs(tg - dist) <= max(0.3, dist * 0.02);
     // an ice lid: a flat, level surface (a mesh such as a frozen pond's slab) with ice ground at most 6 m below it
     bool lid = false;
-    if (!onGround && tg > dist && (tg - dist) * abs(V.y) < 6.0) {
+    // cfg icelid = how far below the lid the ice ground may lie (m, default 14; the old build used 6), cfg icelidwidth = how wide the lid
+    // must be level (m, default 1.2; 0 = off). Both ride in the free .w slots of the spark / surf vectors.
+    const float lidGap = u.spark.w > 0.0 ? u.spark.w : 6.0;
+    if (!onGround && tg > dist && (tg - dist) * abs(V.y) < lidGap) {
         ivec2 qr = min(p + ivec2(1, 0), sz - 1), qu = min(p + ivec2(0, 1), sz - 1);
         float zr = texelFetch(uWDepth, qr, 0).r, zu = texelFetch(uWDepth, qu, 0).r;
         if (zr > 0.0 && zu > 0.0) {
             vec3 n = normalize(cross(worldAt(qr, sz, zr) - P, worldAt(qu, sz, zu) - P));
             lid = abs(n.y) > 0.97;
+            // game 0.35.5 fix: one pixel's normal is flat on every upward-facing facet of a character or a rock, and those got the ice's
+            // reflection as mirror specks. A real lid is level over a metre around the pixel: probe 4 points about lidW metres away.
+            const float lidW = u.surf.w;
+            if (lid && lidW > 0.0) {
+                float pixM = max(length(worldAt(qr, sz, zr) - P), 1e-4);
+                int kk = int(clamp(lidW / pixM, 4.0, 40.0));
+                ivec2 offs[4] = ivec2[4](ivec2(kk, 0), ivec2(-kk, 0), ivec2(0, kk), ivec2(0, -kk));
+                for (int oi = 0; oi < 4; ++oi) {
+                    ivec2 qq = clamp(p + offs[oi], ivec2(0), sz - 1);
+                    float zq = texelFetch(uWDepth, qq, 0).r;
+                    if (zq <= 0.0 || abs(worldAt(qq, sz, zq).y - P.y) > max(0.06, dist * 0.004)) { lid = false; break; }
+                }
+            }
         }
     }
     if (!onGround && !lid) return;   // something else (a character, a wall) is in front

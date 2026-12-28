@@ -100,6 +100,7 @@ static int g_grass = 1;           // step 24: grass (non-indexed triangle strips
 static bool g_iceOn = true;               // cfg icefx: reflections on ice (level ground whose terrain material is ice)
 static std::string g_iceMats = "22";      // cfg icemats: terrain material ids that are ice (22 = the Valley's rink)
 static float g_iceF0 = 0.15f, g_iceRefl = 0.5f;   // cfg icef0 / icerefl
+static float g_iceLidGap = 14.0f, g_iceLidW = 1.2f;   // cfg icelid (m the ice ground may lie below an ice lid) / icelidwidth (m a lid must be level, 0 = off)
 static std::string g_snowMats = "35";     // cfg snowmats: terrain material ids that are snow (35 = the Valley's)
 static float g_sparkle = 3.0f, g_sparkDens = 0.08f;   // cfg sparkle (strength, 0 = off) / sparkdens (share of crystals that can flash)
 static std::atomic<bool> g_fpsOn{false};   // FPS counter in the corner (Ctrl+F, cfg fps=1)
@@ -129,17 +130,28 @@ static const uint64_t kMatBakeVs[] = {0x80d5b0d5e9f45e34ull,    // RockFaceShMes
                                       0x56c003f7b5e9b06eull};   // GrassShSkirt (the big grass ground): the same
 static bool IsBakeVs(uint64_t vs) { for (uint64_t k : kMatBakeVs) if (k == vs) return true; return false; }
 // Grass ground is drawn with blending on but writes depth like any solid surface: without it rays fly through the ground.
-static const uint64_t kSolidBlendedVs[] = {0xa179ffcd45e93352ull, 0x56c003f7b5e9b06eull};   // GrassSh, GrassShSkirt
+static const uint64_t kSolidBlendedVs[] = {0xa179ffcd45e93352ull, 0x56c003f7b5e9b06eull,   // GrassSh, GrassShSkirt (old build)
+                                           // game 0.35.5: blended, bind1 stride 28 (GrassSh layout)
+                                           0x440b143c3ef6b1e9ull, 0x793905e582412e5full, 0x82b4f282239e1f8cull, 0xa1df6db100a5c524ull,
+                                           // game 0.35.5: blended, bind1 stride 12 + bind3 stride 24 (GrassShSkirt layout)
+                                           0x513a03338c9d6ebdull, 0x8794d15b969ec028ull, 0x94148af620eec610ull, 0x96b6af4523d59605ull};
 static bool IsSolidBlended(uint64_t vs) { for (uint64_t k : kSolidBlendedVs) if (k == vs) return true; return false; }
 // Drawn but never seen: depth-only occlusion meshes (TerrainDepth, VisibilityMeshDraw share this fragment shader) and the sun disc.
 // In the ray scene they cast shadows from nowhere and the sun disc can block the sun itself.
-static const uint64_t kHiddenFs[] = {0x3f130610b7dea335ull, 0xa2356e576d88b590ull};   // TerrainDepth / VisibilityMeshDraw, Sun
+static const uint64_t kHiddenFs[] = {0x3f130610b7dea335ull, 0xa2356e576d88b590ull,   // TerrainDepth / VisibilityMeshDraw, Sun (old build)
+                                     0xaa0d8b6c996c84d5ull};                          // Sun (game 0.35.5: vs 40f8cb81f738a89a)
 // More of them by name: the game's own shader files are hashed the same way as the shaders it creates, and every fragment shader whose
 // name contains one of the words of cfg hidefs stays out of the ray scene. "NoShadows" is the game's own word for meshes that cast
 // no shadow; clouds, light shafts (DirectionalLighting) and sky decorations are not solid either. A hash shared by several files is
 // hidden only when every one of those names matches.
-struct HiddenSet { std::unordered_set<uint64_t> fs; std::unordered_map<uint64_t, std::string> name; };
+struct HiddenSet { std::unordered_set<uint64_t> fs; std::unordered_map<uint64_t, std::string> name; std::unordered_map<uint64_t, int> water; std::unordered_set<uint64_t> meshSh, matFs; };
 static std::atomic<const HiddenSet*> g_hideSet{nullptr};   // published once per scan, never freed (a few KB)
+// MeshSh-13f fragment shader: the old build's hash, or (game 0.35.5 changed every hash) any hash whose file in the game folder is named MeshSh-*
+static bool IsMeshShFs(uint64_t fs) {
+    if (fs == kMeshShFs) return true;
+    const HiddenSet* hs = g_hideSet.load(std::memory_order_acquire);
+    return hs && hs->meshSh.count(fs) != 0;
+}
 static std::atomic<uint32_t> g_hideGen{0};                 // +1 per published scan: the geometry cache starts over
 static std::string g_hideFsCfg = "NoShadows,Cloud,DirectionalLighting,Constellation,MoteAnim";   // cfg hidefs
 static std::string g_hideFsApplied;                        // LoadCfg thread only
@@ -328,7 +340,7 @@ static void LogInit() {
 
         char exe[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        Logf("=== SkyRT layer loaded === version %s (build %s) pid=%lu exe=%s", SKYRT_VERSION_STR, SKYRT_BUILD, GetCurrentProcessId(), exe);
+        Logf("=== SkyRT layer loaded === version %s (build %s, game-0.35.5 hash patch 4) pid=%lu exe=%s", SKYRT_VERSION_STR, SKYRT_BUILD, GetCurrentProcessId(), exe);
         Logf("log file: %s", g_logPath);
         Logf("mode: %s", g_logOnly ? "LOG ONLY (game calls are not modified)" : "FULL (RT patching enabled)");
         Logf("if this log has no 'clean shutdown' line at the end, the game crashed or was killed");
@@ -2104,6 +2116,11 @@ static void TpDump() {
 static const uint64_t kMatFs[] = {0xc7e04cd8a8bb69c0ull, 0xd48c7a6fc5216c17ull, 0x0d37c566b2c844e4ull};   // MeshSh, MeshShSl, MeshSlDarkvine: colour = texture s1.b8 * texture s1.b9 (the last two also tint it by a per-draw value, not read yet)
 // Rocks, grass and sand have no colour texture: their colour is a vec3 in the per-draw block (set 0, binding 0), at an offset that depends on the vertex shader.
 // For the rock and grass shaders the vertex shader uses it as albedo; for the two sand shaders this is the vec3 of their block, not traced to the output yet.
+static bool IsMatFs(uint64_t fs) {   // MeshSh / MeshShSl / MeshSlDarkvine: the old hashes, or by the file names found by ScanHiddenFs
+    for (uint64_t k : kMatFs) if (k == fs) return true;
+    const HiddenSet* hs = g_hideSet.load(std::memory_order_acquire);
+    return hs && hs->matFs.count(fs) != 0;
+}
 struct MatVs { uint64_t vs; uint32_t off; };
 static const MatVs kMatVs[] = {{0x17a63a0f3447fc7cull, 0},     // RockFaceSh
                                {0x80d5b0d5e9f45e34ull, 80},    // RockFaceShMesh
@@ -2245,7 +2262,7 @@ static uint32_t MatForDraw(DeviceData* d, VkCommandBuffer cb, uint64_t vs, uint6
     if (!g_matTrack) return 0;
     for (const MatVs& m : kMatVs) if (m.vs == vs) return MatConst(d, cb, vs, m.off);
     bool known = false;
-    for (uint64_t k : kMatFs) if (k == fs) known = true;
+    if (IsMatFs(fs)) known = true;
     if (!known) return 0;
     VkImageView a = VK_NULL_HANDLE, b = VK_NULL_HANDLE;
     {
@@ -3444,10 +3461,18 @@ static const uint64_t kWaterPairs[][2] = {
     {0xea3b35532a171fa7ull, 0x22bd2893320e865eull},   // OceanNearSurfacePatch
     {0x0f588e812739387bull, 0xc90098c3fe75c46cull},   // OceanOrbit
     {0x6daf7e1a3656f565ull, 0x3b9d766d7bcbb0a6ull},   // MeshIceRefraction (ice)
+    // game 0.35.5: candidates from the census (indexed, opaque, stride 16, once per frame outside the main pass). The log line
+    // "water geometry recognised: <name> (draw #N, K indices ...)" tells which is which: 600 indices = OceanMesh, 54150 = Ocean.
+    {0x59d4d17be7851851ull, 0x5743428dbae1c3f0ull},   // new A
+    {0xc1b97a7d822146c1ull, 0x8f76cf68af6a0e5dull},   // new B
 };
-static const char* const kWaterNames[] = {"Ocean", "OceanCinema", "OceanDark", "OceanDarkMesh", "OceanDarkMeshWet", "OceanMesh", "OceanMeshCinema", "OceanMeshWet", "OceanNearSurfacePatch", "OceanOrbit", "MeshIceRefraction"};
+static const char* const kWaterNames[] = {"Ocean", "OceanCinema", "OceanDark", "OceanDarkMesh", "OceanDarkMeshWet", "OceanMesh", "OceanMeshCinema", "OceanMeshWet", "OceanNearSurfacePatch", "OceanOrbit", "MeshIceRefraction", "newWaterA", "newWaterB"};
 static int WaterIndex(uint64_t vs, uint64_t fs) {
     for (int i = 0; i < (int)(sizeof kWaterPairs / sizeof kWaterPairs[0]); ++i) if (kWaterPairs[i][0] == vs && kWaterPairs[i][1] == fs) return i;
+    // game 0.35.5 changed every shader hash: the fragment shader is also recognised by the name of its file in the game folder
+    // (Ocean*, MeshIceRefraction; the file hash equals the runtime hash), found by ScanHiddenFs
+    const HiddenSet* hs = g_hideSet.load(std::memory_order_acquire);
+    if (hs && !hs->water.empty()) { auto it = hs->water.find(fs); if (it != hs->water.end()) return it->second; }
     return -1;
 }
 static bool IsWaterPair(uint64_t vs, uint64_t fs) { return WaterIndex(vs, fs) >= 0; }
@@ -3810,7 +3835,7 @@ static void MainDraw(DeviceData* d, VkCommandBuffer cb, bool indirect, VkBuffer 
     uint64_t surfUvA = 0, surfColA = 0, surfNA = 0;
     uint32_t surfTex = 0;
     float surfScale = 1.0f;
-    if (bufsOk && d->descIdx && g_surfTex && fsHash == kMeshShFs) {
+    if (bufsOk && d->descIdx && g_surfTex && IsMeshShFs(fsHash)) {
         {
             std::lock_guard<std::mutex> lk(d->regMtx);
             auto pit = d->pipes.find(st.pipe);
@@ -4129,8 +4154,8 @@ static bool Invert4(const float* in, float* out) {  // column-major in / out, do
 }
 
 static void DumpUnitVectors(DeviceData* d, const DeviceData::UboRef& u) {
-    std::vector<float> f(1584 / 4);
-    if (!ReadBufHost(d, u.buf, u.off, f.data(), 1584)) { Logf("rt: UBO dump: not readable"); return; }
+    std::vector<float> f(1696 / 4);
+    if (!ReadBufHost(d, u.buf, u.off, f.data(), 1696)) { Logf("rt: UBO dump: not readable"); return; }
     Logf("rt: frame UBO scan for unit-length float3 rows (light direction candidates):");
     int n = 0;
     for (size_t row = 0; row + 3 < f.size() && n < 40; row += 4) {
@@ -4158,7 +4183,7 @@ static void ScanHiddenFs(std::string words) {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring root = exe;
     root = root.substr(0, root.find_last_of(L"\\/")) + L"\\data\\assets\\";
-    struct Grp { bool all = true; std::string first; int n = 0; };
+    struct Grp { bool all = true; std::string first; int n = 0; int water = -2; bool ms = true, mat = true; };   // water: -2 unset, -1 not water, else index in kWaterNames
     std::unordered_map<uint64_t, Grp> groups;
     WIN32_FIND_DATAW pk;
     HANDLE hp = FindFirstFileW((root + L"*").c_str(), &pk);
@@ -4178,7 +4203,13 @@ static void ScanHiddenFs(std::string words) {
                 for (const wchar_t* c = fd.cFileName; *c; ++c) nm += (char)*c;
                 bool match = false;
                 for (const std::string& s : w) if (nm.find(s) != std::string::npos) match = true;
+                int wIdx = -1;   // exact water shader names: "<name>-13f.win.fs.spv" / "-13h" (the first 11 names are the real shaders)
+                for (int q = 0; q < 11; ++q) { const size_t ln = strlen(kWaterNames[q]); if (nm.compare(0, ln, kWaterNames[q]) == 0 && nm.size() > ln && nm[ln] == '-') { wIdx = q; break; } }
                 Grp& g = groups[h];
+                g.water = (g.water == -2) ? wIdx : (g.water == wIdx ? wIdx : -1);
+                auto startsName = [&](const char* w) { const size_t l = strlen(w); return nm.compare(0, l, w) == 0 && nm.size() > l && nm[l] == '-'; };
+                g.ms = g.ms && startsName("MeshSh");
+                g.mat = g.mat && (startsName("MeshSh") || startsName("MeshShSl") || startsName("MeshSlDarkvine"));
                 g.all = g.all && match;
                 if (g.first.empty()) g.first = nm;
                 ++g.n;
@@ -4190,6 +4221,10 @@ static void ScanHiddenFs(std::string words) {
     HiddenSet* s = new HiddenSet;
     std::string list;
     for (auto& kv : groups) s->name[kv.first] = kv.second.first;   // names of all of them, for the logs
+    for (auto& kv : groups) if (kv.second.water >= 0) s->water[kv.first] = kv.second.water;
+    for (auto& kv : groups) { if (kv.second.ms) s->meshSh.insert(kv.first); if (kv.second.mat) s->matFs.insert(kv.first); }
+    { std::string ml; for (uint64_t h : s->meshSh) { char t[32]; snprintf(t, sizeof t, " %016llx", (unsigned long long)h); ml += t; }
+      Logf("rt: MeshSh by file name:%s | material shaders (MeshSh family) found: %zu", ml.c_str(), s->matFs.size()); }
     for (auto& kv : groups)
         if (kv.second.all && !w.empty()) {
             s->fs.insert(kv.first);
@@ -4198,6 +4233,8 @@ static void ScanHiddenFs(std::string words) {
     g_hideSet.store(s, std::memory_order_release);
     g_hideGen.fetch_add(1);
     Logf("rt: hidefs=%s: %zu fragment shaders of %zu stay out of the ray scene:%s", words.c_str(), s->fs.size(), groups.size(), list.c_str());
+    { std::string wl; for (auto& kv : s->water) { char t[64]; snprintf(t, sizeof t, " %s=%016llx", kWaterNames[kv.second], (unsigned long long)kv.first); wl += t; }
+      Logf("rt: water shaders found by file name: %zu%s", s->water.size(), wl.c_str()); }
 }
 
 static void LoadCfg(bool logIt) {  // SkyRT.cfg next to the DLL, re-read while the game runs
@@ -4312,6 +4349,8 @@ static void LoadCfg(bool logIt) {  // SkyRT.cfg next to the DLL, re-read while t
         else if (!strcmp(key, "snowmats")) { std::string s = sv; while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back(); g_snowMats = s; }
         else if (!strcmp(key, "icef0")) g_iceF0 = (float)std::max(0.0, std::min(1.0, v));
         else if (!strcmp(key, "icerefl")) g_iceRefl = (float)std::max(0.0, std::min(1.0, v));
+        else if (!strcmp(key, "icelid")) g_iceLidGap = (float)std::max(0.0, std::min(60.0, v));
+        else if (!strcmp(key, "icelidwidth")) g_iceLidW = (float)std::max(0.0, std::min(5.0, v));
         else if (!strcmp(key, "icemats")) { std::string s = sv; while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back(); g_iceMats = s; }
         else if (!strcmp(key, "fps")) { const int fv = v != 0.0 ? 1 : 0; if (fv != g_fpsCfg) { g_fpsCfg = fv; g_fpsOn = fv != 0; } }
         else if (!strcmp(key, "grass")) g_grass = v != 0.0;
@@ -5752,7 +5791,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
     const bool matOn = g_matTrack && d->matPipe;
     par->mat[0] = (g_guard && d->castPtr ? 64u : 0u) | (d->domeView ? 32u : 0u) | (g_castProbe && d->castPtr ? 16u : 0u) | (matOn && g_matAlbedo.load(std::memory_order_relaxed) ? 1u : 0u) | (matOn && (g_view == 8 || g_view == 10) ? 2u : 0u) | (matOn && g_view == 9 ? 4u : 0u) | (matOn && g_view == 10 ? 8u : 0u);
     par->mat[1] = (uint32_t)(slot - d->rtSlots);
-    par->surf[0] = g_surfRefl; par->surf[1] = g_surfRough; par->surf[2] = (float)g_surfRays; par->surf[3] = 0.0f;
+    par->surf[0] = g_surfRefl; par->surf[1] = g_surfRough; par->surf[2] = (float)g_surfRays; par->surf[3] = g_iceLidW;   // .w: the ice pass reads the lid width here
     par->mat[0] |= (g_view == 11 ? 128u : 0u) | (g_view == 12 ? 256u : 0u) | (g_view == 13 ? 512u : 0u) |
                    (d->descIdx && g_surfTex && d->surfPtr && par->mat[1] < 8 && d->geoVOk[par->mat[1]] ? 1024u : 0u);
     par->mat[2] = (uint32_t)(g_matGain * 256.0f);
@@ -5762,7 +5801,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
     }
     {
         float sc[3] = {}, ac[3] = {}, kc[3] = {};
-        const bool ok = ReadBufHost(d, ubo.buf, ubo.off + 912, sc, sizeof sc) && ReadBufHost(d, ubo.buf, ubo.off + 944, ac, sizeof ac) && ReadBufHost(d, ubo.buf, ubo.off + 1184, kc, sizeof kc) &&
+        const bool ok = ReadBufHost(d, ubo.buf, ubo.off + 912, sc, sizeof sc) && ReadBufHost(d, ubo.buf, ubo.off + 944, ac, sizeof ac) && ReadBufHost(d, ubo.buf, ubo.off + 1296, kc, sizeof kc) &&
                         FiniteMat(sc, 3) && FiniteMat(ac, 3) && FiniteMat(kc, 3);
         par->sunCol[0] = sc[0]; par->sunCol[1] = sc[1]; par->sunCol[2] = sc[2]; par->sunCol[3] = ok ? 1.0f : 0.0f;
         par->ambCol[0] = ac[0]; par->ambCol[1] = ac[1]; par->ambCol[2] = ac[2]; par->ambCol[3] = 0.0f;
@@ -5784,7 +5823,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             par->ice[0] = (uint32_t)ia; par->ice[1] = (uint32_t)(ia >> 32); par->ice[2] = ia ? (uint32_t)d->lvl.tris : 0u;
             par->ice[3] = ia ? ((g_iceOn && d->lvl.hasIce) ? 1u : 0u) | ((g_sparkle > 0.0f && d->lvl.hasSnow) ? 2u : 0u) : 0u;
         }
-        par->spark[0] = g_sparkle; par->spark[1] = g_sparkDens; par->spark[2] = 0.025f; par->spark[3] = 0.0f;
+        par->spark[0] = g_sparkle; par->spark[1] = g_sparkDens; par->spark[2] = 0.025f; par->spark[3] = g_iceLidGap;   // .w: the ice pass reads the lid gap here
         static std::atomic<uint64_t> cn{0};
         if (matOn && cn.fetch_add(1) % 1800 == 0) Logf("rt: hit lighting: sun colour %.3f %.3f %.3f, shade %.3f %.3f %.3f, sky %.3f %.3f %.3f (%s), vertex reads %s", (double)sc[0], (double)sc[1], (double)sc[2], (double)ac[0], (double)ac[1], (double)ac[2], (double)kc[0], (double)kc[1], (double)kc[2], ok ? "read" : "NOT readable", par->mat[3] ? "on" : "off");
     }
@@ -6000,7 +6039,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
         d->CmdDispatch(cb, (m.w + 7) / 8, (m.h + 7) / 8, 1);
         static std::atomic<uint64_t> iceRuns{0};
         const uint64_t ir = ++iceRuns;
-        if (ir == 1 || ir % 6000 == 0) Logf("rt: ice reflections: pass #%llu (%u ice-able ground triangles)", (unsigned long long)ir, par->ice[2]);
+        if (ir == 1 || ir % 6000 == 0) Logf("rt: ice reflections: pass #%llu (%u ice-able ground triangles, lid gap %.1f m, lid width %.1f m)", (unsigned long long)ir, par->ice[2], g_iceLidGap, g_iceLidW);
     }
 
     if (d->surfPipe && par->surf[0] > 0.0f && (par->mat[0] & 1024u) && g_view == 0) {   // pass 4: reflections on the models, by their own roughness and normal maps
@@ -6346,7 +6385,7 @@ static VKAPI_ATTR void VKAPI_CALL SkyRT_UpdateDescriptorSets(VkDevice device, ui
                 continue;
             for (uint32_t k = 0; k < w.descriptorCount; ++k) {
                 const VkDescriptorBufferInfo& bi = w.pBufferInfo[k];
-                if (bi.range != 1584) continue;
+                if (bi.range != 1584 && bi.range != 1696) continue;
                 d->uboWrites++;
                 std::lock_guard<std::mutex> lk(d->uboMtx);
                 if (w.dstSet && d->setUbo.size() < 200000) d->setUbo[w.dstSet] = DeviceData::UboRef{bi.buffer, bi.offset};
@@ -6407,7 +6446,7 @@ static void LogStep5Info(DeviceData* d) {
         std::lock_guard<std::mutex> lk(d->uboMtx);
         cands = d->uboCands;
     }
-    Logf("  global frame UBO candidates (descriptor range == 1584): %zu, matching descriptor writes so far: %llu",
+    Logf("  global frame UBO candidates (descriptor range == 1584/1696): %zu, matching descriptor writes so far: %llu",
          cands.size(), (unsigned long long)d->uboWrites.load());
     for (size_t i = 0; i < cands.size() && i < 6; ++i) {
         float m[16] = {};
