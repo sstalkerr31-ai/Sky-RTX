@@ -137,6 +137,7 @@ layout(set = 0, binding = 14, rgba16f) uniform readonly image2D uFrame;   // the
 layout(set = 0, binding = 11, std430) readonly buffer GeoMat { uint geoMat[]; };   // the material tables of the trace pass
 struct MatColor { vec4 c; vec4 pad[15]; };
 layout(set = 0, binding = 12, std430) readonly buffer MatColors { MatColor matColor[]; };
+layout(set = 0, binding = 15, std430) buffer CastHist { uint castHist[]; };   // castprobe: the ice pass writes how its test went for the middle pixel (words 210072..210079)
 
 vec4 hitMaterial(uint inst, uint geom) {
     if ((u.mat.x & 1u) == 0u || inst != 0u || geom >= 30000u) return vec4(0.0);
@@ -330,16 +331,20 @@ void main() {
     if (dist < 0.01) return;
     vec3 V = toP / dist;
 #ifdef ICE
+    // castprobe (u.mat.x bit 16): how the ice test goes at the middle pixel of the screen -> castHist[210072..210079]
+    const bool iceDbg = (u.mat.x & 16u) != 0u && p == sz / 2;
+    if (iceDbg) { castHist[210072u] = 0u; castHist[210073u] = floatBitsToUint(dist); castHist[210074u] = 0u; castHist[210075u] = 0u; castHist[210076u] = 0u; castHist[210077u] = 0u; castHist[210078u] = 0u; }
     // ice: the camera ray, looking only at the level ground (instance mask 2), must meet it at this pixel's depth on a triangle
     // whose terrain material is ice
-    if (u.ice.w == 0u || u.ice.z == 0u || u.lvl.z == 0u) return;
+    if (u.ice.w == 0u || u.ice.z == 0u || u.lvl.z == 0u) { if (iceDbg) castHist[210072u] = 1u; return; }
     if (z <= 0.0) return;
     rayQueryEXT rc;
     rayQueryInitializeEXT(rc, uTlas, gl_RayFlagsOpaqueEXT, 0x02, u.cam.xyz, 0.0, V, dist + 8.0 / max(abs(V.y), 0.1));
     while (rayQueryProceedEXT(rc)) {}
-    if (rayQueryGetIntersectionTypeEXT(rc, true) == gl_RayQueryCommittedIntersectionNoneEXT) return;
+    if (rayQueryGetIntersectionTypeEXT(rc, true) == gl_RayQueryCommittedIntersectionNoneEXT) { if (iceDbg) castHist[210072u] = 2u; return; }
     float tg = rayQueryGetIntersectionTEXT(rc, true);
     bool onGround = abs(tg - dist) <= max(0.3, dist * 0.02);
+    if (iceDbg) { castHist[210075u] = floatBitsToUint(tg); castHist[210077u] = onGround ? 1u : 0u; if (onGround) castHist[210072u] = 3u; }
     // an ice lid: a flat, level surface (a mesh such as a frozen pond's slab) with ice ground at most 6 m below it
     bool lid = false;
     // cfg icelid = how far below the lid the ice ground may lie (m, default 14; the old build used 6), cfg icelidwidth = how wide the lid
@@ -351,28 +356,35 @@ void main() {
         if (zr > 0.0 && zu > 0.0) {
             vec3 n = normalize(cross(worldAt(qr, sz, zr) - P, worldAt(qu, sz, zu) - P));
             lid = abs(n.y) > 0.97;
+            if (iceDbg && lid) { castHist[210072u] = 4u; castHist[210077u] |= 2u; }
             // game 0.35.5 fix: one pixel's normal is flat on every upward-facing facet of a character or a rock, and those got the ice's
             // reflection as mirror specks. A real lid is level over a metre around the pixel: probe 4 points about lidW metres away.
             const float lidW = u.surf.w;
             if (lid && lidW > 0.0) {
                 float pixM = max(length(worldAt(qr, sz, zr) - P), 1e-4);
                 int kk = int(clamp(lidW / pixM, 4.0, 40.0));
+                float yMax = 0.0;
                 ivec2 offs[4] = ivec2[4](ivec2(kk, 0), ivec2(-kk, 0), ivec2(0, kk), ivec2(0, -kk));
                 for (int oi = 0; oi < 4; ++oi) {
                     ivec2 qq = clamp(p + offs[oi], ivec2(0), sz - 1);
                     float zq = texelFetch(uWDepth, qq, 0).r;
-                    if (zq <= 0.0 || abs(worldAt(qq, sz, zq).y - P.y) > max(0.06, dist * 0.004)) { lid = false; break; }
+                    float dy = zq > 0.0 ? abs(worldAt(qq, sz, zq).y - P.y) : 1000.0;
+                    yMax = max(yMax, dy);
+                    if (zq <= 0.0 || dy > max(0.06, dist * 0.004)) { lid = false; break; }
                 }
+                if (iceDbg) { castHist[210074u] = floatBitsToUint(yMax); castHist[210078u] = uint(kk); castHist[210072u] = lid ? 5u : 6u; if (!lid) castHist[210077u] &= ~2u; }
             }
         }
     }
-    if (!onGround && !lid) return;   // something else (a character, a wall) is in front
+    if (!onGround && !lid) { if (iceDbg) castHist[210072u] = 7u; return; }   // something else (a character, a wall) is in front
     uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rc, true));
-    if (prim >= u.ice.z) return;
+    if (prim >= u.ice.z) { if (iceDbg) castHist[210072u] = 8u; return; }
     uint pair = (read32(u.ice.xy, (prim * 2u) & ~3u) >> (((prim * 2u) & 2u) * 8u)) & 0xFFFFu;
     float iceW = float(pair & 255u) / 255.0, snowW = float(pair >> 8) / 255.0;
     if ((u.ice.w & 1u) == 0u) iceW = 0.0;
+    if (iceDbg) castHist[210076u] = floatBitsToUint(iceW);
     if (iceW < 0.3) {
+        if (iceDbg && castHist[210072u] < 9u) castHist[210072u] = 9u;
         // snow sparkles: every crystal-sized cell holds one tilted facet; it flashes when the sun, the facet and the eye line up
         if ((u.ice.w & 2u) == 0u || !onGround || snowW < 0.5 || u.sunCol.w < 0.5) return;
         vec3 sl = normalize(u.sun.xyz);
@@ -394,12 +406,17 @@ void main() {
         while (rayQueryProceedEXT(rs)) {}
         if (rayQueryGetIntersectionTypeEXT(rs, true) != gl_RayQueryCommittedIntersectionNoneEXT) return;
         float fade = (1.0 - smoothstep(30.0, 60.0, dist)) * smoothstep(0.5, 0.8, snowW);
+        // sparkles are sunlight glints: in the dim light of night / deep dusk (the game's sun colour is a hundredth of daylight) they
+        // would be far brighter than the snow around them and look like white ice bits - fade them out with the light
+        float dayL = dot(u.sunCol.rgb, vec3(0.2126, 0.7152, 0.0722));
+        fade *= smoothstep(0.06, 0.30, dayL);
+        if (fade <= 0.0) return;
         vec3 col = imageLoad(uWater, p).rgb + u.sunCol.rgb * (a * u.spark.x * 6.0 * fade);
         if (any(isnan(col)) || any(isinf(col))) return;
         imageStore(uWater, p, vec4(min(col, vec3(60.0)), imageLoad(uWater, p).a));
         return;
     }
-    if (abs(groundNormal(prim).y) < 0.8 && !lid) return;   // ice lies flat
+    if (abs(groundNormal(prim).y) < 0.8 && !lid) { if (iceDbg) castHist[210072u] = 10u; return; }   // ice lies flat
     float edge = smoothstep(0.3, 0.8, iceW);       // where the ice blends into snow the reflection fades
 #elif defined(SURF)
     // a model: the camera ray, looking only at the cached scene (instance mask 1), must meet it at this pixel's depth on a MeshSh surface
@@ -490,6 +507,9 @@ void main() {
     float k = clamp(F * strength * 2.0, 0.0, 0.95) * edge;
 #endif
     if (u.wat.y > 0.5) k = 1.0;   // debug: only the reflection
+#ifdef ICE
+    if (iceDbg) { castHist[210072u] = 11u; castHist[210074u] = floatBitsToUint(k); castHist[210079u] = u.wat.y > 0.5 ? 1u : 0u; }
+#endif
     vec3 outc = mix(wc, refl, k);
     if (u.wat.y > 1.5) outc = dbg * 0.5;
     if (any(isnan(outc)) || any(isinf(outc))) return;

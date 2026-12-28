@@ -3063,7 +3063,7 @@ static bool EnsurePaintResources(DeviceData* d) {
             d->MapMemory(d->device, d->geoMatMem, 0, VK_WHOLE_SIZE, 0, &gp) != VK_SUCCESS || !gp ||
             d->MapMemory(d->device, d->matColMem, 0, VK_WHOLE_SIZE, 0, &cp) != VK_SUCCESS || !cp) { Logf("!!! rt: material buffers failed"); return false; }
         void* hp = nullptr;
-        if (!MakeBufEx(d, (VkDeviceSize)((kMaxCacheGeoms + 8) * 5 + 8 + kMaxCacheGeoms * 2 + 8 + 16) * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, d->castBuf, d->castMem, da) ||
+        if (!MakeBufEx(d, (VkDeviceSize)((kMaxCacheGeoms + 8) * 5 + 8 + kMaxCacheGeoms * 2 + 8 + 24) * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, d->castBuf, d->castMem, da) ||
             d->MapMemory(d->device, d->castMem, 0, VK_WHOLE_SIZE, 0, &hp) != VK_SUCCESS || !hp) { Logf("!!! rt: shadow probe buffer failed"); return false; }
         d->castPtr = (uint32_t*)hp;
         memset(hp, 0, (size_t)((kMaxCacheGeoms + 8) * 5 + 8) * sizeof(uint32_t));
@@ -5345,6 +5345,7 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                 if (front < 40 || front < agree * 3) continue;
                 auto it = d->geoCache.find(keys[g]);
                 if (it == d->geoCache.end()) continue;
+                const float gx = it->second.hasXf ? it->second.xf.matrix[0][3] : 0.0f, gy = it->second.hasXf ? it->second.xf.matrix[1][3] : 0.0f, gz = it->second.hasXf ? it->second.xf.matrix[2][3] : 0.0f;
                 d->banned.insert(keys[g]);
                 d->cacheTris -= std::min<uint64_t>(d->cacheTris, it->second.r.primitiveCount);
                 d->geoCache.erase(it);
@@ -5354,8 +5355,9 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                 if (gl.fetch_add(1) < 60) {
                     uint64_t fs = 0;
                     fs = FsOfKey(d, keys[g]);
-                    Logf("guard: %s (%u tris, vertex stride %u%s) is met %u times in front of the game's picture, %u times on it - out of the ray scene until the next level",
-                         fs ? FsName(fs).c_str() : "?", keys[g].count / 3, keys[g].stride, keys[g].xf ? ", placed by a matrix" : "", front, agree);
+                    Logf("guard: %s (%u tris, vertex stride %u%s) is met %u times in front of the game's picture, %u times on it - out of the ray scene until the next level%s",
+                         fs ? FsName(fs).c_str() : "?", keys[g].count / 3, keys[g].stride, keys[g].xf ? ", placed by a matrix" : "", front, agree,
+                         keys[g].xf ? (std::string(" (placed at ") + std::to_string(gx) + " " + std::to_string(gy) + " " + std::to_string(gz) + ")").c_str() : "");
                 }
             }
             memset(gc, 0, kMaxCacheGeoms * 2 * sizeof(uint32_t));
@@ -5466,7 +5468,17 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
                                 s[1], s[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14]);
             else if (s[0] == 2) Logf("aim surface: the middle of the screen is no surface with textures (geometry %u)", s[1]);
         }
-        memset(d->castPtr + n * 5 + 8 + kMaxCacheGeoms * 2, 0, 24 * sizeof(uint32_t));
+        {   // the ice pass at the middle of the screen (castprobe on): where its test went or that it reflected
+            const uint32_t* s = d->castPtr + n * 5 + 8 + kMaxCacheGeoms * 2 + 8 + 16;
+            float f1 = 0, f2 = 0, f3 = 0, f4 = 0;
+            memcpy(&f1, &s[1], 4); memcpy(&f2, &s[2], 4); memcpy(&f3, &s[3], 4); memcpy(&f4, &s[4], 4);
+            static const char* const kSt[] = {"?", "pass off / no ice table", "camera ray missed the ground", "ground (onGround)", "lid: level normal ok",
+                                              "lid: probe ok", "lid: PROBE FAILED", "not ground and not lid", "ground prim out of range", "iceW < 0.3 (snow / none)",
+                                              "ground not flat", "REFLECTION APPLIED"};
+            if (s[0] >= 1 && s[0] <= 11) Logf("ice aim: %s | dist %.2f m, ground at %.2f m, iceW %.2f | %s%s | probe kk %u px, y diff/edge %.3f", kSt[s[0]], (double)f1, (double)f3, (double)f4,
+                                              (s[5] & 1u) ? "onGround" : "off ground", (s[5] & 2u) ? ", lid" : "", s[6], (double)f2);
+        }
+        memset(d->castPtr + n * 5 + 8 + kMaxCacheGeoms * 2, 0, 32 * sizeof(uint32_t));
     }
 
     // ---- (re)build BLAS + TLAS only when the set of geometry changed, otherwise reuse the newest complete slot
