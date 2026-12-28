@@ -4945,14 +4945,26 @@ static void LevelUpdate(DeviceData* d, VkCommandBuffer cb) {
     g.gen = gen;
     const char* failed = nullptr;
     const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    const VkDeviceSize vbBytes = t->pos.size() * sizeof(float), ibBytes = t->idx.size() * sizeof(uint32_t);
+    // the ground's vertex buffer: 24 bytes per vertex - position xyz (+0) and the baked smooth normal xyz (+12, unit length, 0 = none).
+    // The ice pass reflects steep pond ice by the smooth normal (interpolated over the triangle), so the facets do not show as patches.
+    const size_t vc = t->pos.size() / 3;
+    const VkDeviceSize vbBytes = (VkDeviceSize)vc * 24, ibBytes = t->idx.size() * sizeof(uint32_t);
     VkDeviceAddress vbAddr = 0, ibAddr = 0, dummy = 0, scrAddr = 0;
     if (!MakeBufEx(d, vbBytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, g.vb, g.vbMem, vbAddr)) failed = "vertex buffer";
     else if (!MakeBufEx(d, ibBytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, g.ib, g.ibMem, ibAddr)) failed = "index buffer";
     else {
         void* p = nullptr;
         if (d->MapMemory(d->device, g.vbMem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) failed = "vertex map";
-        else { memcpy(p, t->pos.data(), (size_t)vbBytes); d->UnmapMemory(d->device, g.vbMem); }
+        else {
+            float* vout = (float*)p;
+            const bool haveN = t->nrm.size() >= vc * 3;
+            for (size_t v = 0; v < vc; ++v) {
+                memcpy(vout + v * 6, &t->pos[v * 3], 12);
+                if (haveN) memcpy(vout + v * 6 + 3, &t->nrm[v * 3], 12);
+                else { vout[v * 6 + 3] = vout[v * 6 + 4] = vout[v * 6 + 5] = 0.0f; }
+            }
+            d->UnmapMemory(d->device, g.vbMem);
+        }
         if (!failed && (d->MapMemory(d->device, g.ibMem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)) failed = "index map";
         else if (!failed) { memcpy(p, t->idx.data(), (size_t)ibBytes); d->UnmapMemory(d->device, g.ibMem); }
     }
@@ -4962,8 +4974,8 @@ static void LevelUpdate(DeviceData* d, VkCommandBuffer cb) {
     geo.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
     geo.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
     geo.geometry.triangles.vertexData.deviceAddress = vbAddr;
-    geo.geometry.triangles.vertexStride = 12;
-    geo.geometry.triangles.maxVertex = (uint32_t)(t->pos.size() / 3) - 1;
+    geo.geometry.triangles.vertexStride = 24;
+    geo.geometry.triangles.maxVertex = (uint32_t)vc - 1;
     geo.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
     geo.geometry.triangles.indexData.deviceAddress = ibAddr;
     VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};

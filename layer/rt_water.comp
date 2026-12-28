@@ -121,16 +121,28 @@ bool surfaceAt(uint geom, uint prim, vec2 bary, float pix, out vec3 N, out vec3 
     return true;
 }
 #endif
+// the level ground's vertex buffer: 24 bytes per vertex - position xyz (+0) and the baked smooth normal xyz (+12, 0 = none)
 // normal of a triangle of the level ground (read from its own buffers)
 vec3 groundNormal(uint prim) {
     vec3 v[3];
     for (uint k = 0u; k < 3u; ++k) {
         uint vi = read32(u.lvl.xy, (prim * 3u + k) * 4u);
-        v[k] = vec3(uintBitsToFloat(read32(u.lvl.zw, vi * 12u)), uintBitsToFloat(read32(u.lvl.zw, vi * 12u + 4u)), uintBitsToFloat(read32(u.lvl.zw, vi * 12u + 8u)));
+        v[k] = vec3(uintBitsToFloat(read32(u.lvl.zw, vi * 24u)), uintBitsToFloat(read32(u.lvl.zw, vi * 24u + 4u)), uintBitsToFloat(read32(u.lvl.zw, vi * 24u + 8u)));
     }
     vec3 n = cross(v[1] - v[0], v[2] - v[0]);
     float l = length(n);
     return l > 1e-12 ? n / l : vec3(0.0, 1.0, 0.0);
+}
+// the smooth normal of the level ground at a hit: the three vertices' baked normals weighted by the barycentrics (0 when the file has none)
+vec3 groundSmoothNormal(uint prim, vec2 bary) {
+    float w[3] = float[3](1.0 - bary.x - bary.y, bary.x, bary.y);
+    vec3 n = vec3(0.0);
+    for (uint k = 0u; k < 3u; ++k) {
+        uint vi = read32(u.lvl.xy, (prim * 3u + k) * 4u);
+        n += vec3(uintBitsToFloat(read32(u.lvl.zw, vi * 24u + 12u)), uintBitsToFloat(read32(u.lvl.zw, vi * 24u + 16u)), uintBitsToFloat(read32(u.lvl.zw, vi * 24u + 20u))) * w[k];
+    }
+    float l = length(n);
+    return l > 0.1 ? n / l : vec3(0.0);
 }
 layout(set = 0, binding = 16, rgba16f) uniform readonly image2D uDome;   // the sky seen so far, all around (rt_fx writes it), alpha = seen
 layout(set = 0, binding = 14, rgba16f) uniform readonly image2D uFrame;   // the frame as the game drew it, full resolution; alpha = its depth
@@ -553,39 +565,47 @@ void main() {
         }
         ICE_FINISH();
     }
-    // ice lies flat: a flat triangle reflects with the up normal. A steep one reflects only under a flat lid slab of the level
-    // (the frozen pond under the MeshShSl slab; the slab is culled by the game from below and banned from the ray scene, so the slabs
-    // come from the level files) - there the real slope normal is used
+    // Ice is ice: a steep surface (a frozen block, an ice fall, the wall of the pit) reflects by its real smooth normal; only flat
+    // triangles reflect with the up normal. (The first ice build used the up normal for everything and so kept to flat ground, |ny| >= 0.8.)
     vec3 gn = groundNormal(prim);
     if (dot(gn, V) > 0.0) gn = -gn;              // the side the camera sees
     ny8 = uint(clamp(abs(gn.y), 0.0, 1.0) * 255.0);
     bool steep = gn.y < 0.8;
-    if (steep && !lid) {
-        bool underLid = false;
+    // the ground below a flat slab of the level (inside its box, not deeper than lidGap): the frozen pond in the pit under the MeshShSl
+    // slab (the slab is culled by the game from below and banned from the ray scene, so the slabs come from the level files)
+    bool underLid = false;
+    if (onGround && lidCount > 0u) {
         for (uint li = 0u; li < lidCount; ++li) {
             vec4 a = lidRec[li * 2u]; vec4 b = lidRec[li * 2u + 1u];
             if (P.x >= a.x && P.x <= a.z && P.z >= a.y && P.z <= a.w && P.y < b.x && b.x - P.y <= lidGap) { underLid = true; break; }
         }
-        if (underLid) flags |= 128u;
-        else { cls = IC_STEEP; if (iceDbg) castHist[210072u] = 10u; ICE_FINISH(); }
     }
+    if (underLid) flags |= 128u;
     cls = lid ? IC_LID_ICE : IC_GROUND_ICE;
     float edge = smoothstep(0.3, 0.8, iceW);       // where the ice blends into snow the reflection fades
     // smooth, with the faintest unevenness so it does not look like glass
     vec2 hn = fract(sin(vec2(dot(floor(P.xz * 4.0), vec2(12.9898, 78.233)), dot(floor(P.xz * 4.0), vec2(39.346, 11.135)))) * 43758.5453) - 0.5;
     vec3 N, R;
-    if (!steep || lid) {   // the reflecting surface itself is flat (flat ground or the lid slab): normal up
+    if (onGround && (steep || underLid)) {
+        // steep ice anywhere, and the ice under a lid slab: the file's smooth vertex normal, interpolated over the triangle. A
+        // per-triangle normal jumps at every edge (the facets reflect different parts of the scene: a broken-mirror look); the
+        // interpolated one is continuous across the edges and is the normal the game itself shades the ice with.
+        vec3 sn = groundSmoothNormal(prim, rayQueryGetIntersectionBarycentricsEXT(rc, true));
+        if (dot(sn, sn) < 0.25) sn = gn;                  // no baked normal in the file: the triangle's own
+        if (dot(sn, gn) < 0.0) sn = -sn;                  // the side the camera sees
+        N = normalize(sn + vec3(hn.x, 0.0, hn.y) * 0.012);
+        R = reflect(V, N);
+        if (dot(R, gn) < 0.02) R = normalize(R - gn * (dot(R, gn) - 0.02));   // must not send the ray into the ice itself
+    } else {               // flat ice (flat ground outside the slabs, or the lid slab itself): normal up
         N = normalize(vec3(hn.x * 0.012, 1.0, hn.y * 0.012));
         R = reflect(V, N);
         if (R.y < 0.0) R.y = -R.y;   // must not send the ray into the ice itself
-    } else {               // steep ice under a lid: the real slope normal
-        N = normalize(gn + vec3(hn.x, 0.0, hn.y) * 0.012);
-        R = reflect(V, N);
-        if (dot(R, gn) < 0.02) R = normalize(R - gn * (dot(R, gn) - 0.02));   // must not send the ray into the ice itself
     }
     vec3 wc = imageLoad(uWater, p).rgb;
     vec3 dbg;
-    vec3 refl = traceRefl(P + N * 0.05, R, wc, dbg);
+    // the ray starts 5 cm off the ice along the triangle's own plane, not along the smooth normal: a smooth normal far from the facet
+    // would leave the origin inside the ice. For the lid slab (P is on the slab) the up normal is the plane's.
+    vec3 refl = traceRefl(onGround ? P + gn * 0.05 : P + N * 0.05, R, wc, dbg);
     float cosv = max(dot(-V, N), 0.0);
     float F0 = clamp(u.wat.z, 0.0, 1.0), strength = u.wat.w;
     float F = F0 + (1.0 - F0) * pow(1.0 - cosv, 5.0);
