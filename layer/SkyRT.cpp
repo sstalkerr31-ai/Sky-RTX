@@ -730,6 +730,7 @@ struct DeviceData {
     VkBuffer castBuf = VK_NULL_HANDLE; VkDeviceMemory castMem = VK_NULL_HANDLE; uint32_t* castPtr = nullptr;   // binding 15: shadow-ray hit counts
     VkBuffer capBuf = VK_NULL_HANDLE, capDummy = VK_NULL_HANDLE; VkDeviceMemory capMem = VK_NULL_HANDLE, capDummyMem = VK_NULL_HANDLE;   // binding 20: ice capture records / a tiny placeholder
     uint32_t* capPtr = nullptr; size_t capBytes = 0;
+    VkBuffer lidBuf = VK_NULL_HANDLE; VkDeviceMemory lidMem = VK_NULL_HANDLE; float* lidPtr = nullptr; uint64_t lidGen = 0;   // binding 21: flat slabs of the level (ice lids)
     uint64_t castLast = 0;
     bool lvlFailed = false;
     // step 8: trace + composite passes, own result images, per-frame parameter buffers
@@ -2976,7 +2977,7 @@ static bool EnsurePaintResources(DeviceData* d) {
     d->paintTried = true;
     g_stage = "EnsurePaintResources";
 
-    VkDescriptorSetLayoutBinding b[21] = {};
+    VkDescriptorSetLayoutBinding b[22] = {};
     const VkDescriptorType types[17] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -2993,14 +2994,15 @@ static bool EnsurePaintResources(DeviceData* d) {
     b[18].binding = 18; b[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[18].descriptorCount = 1; b[18].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     b[19].binding = 19; b[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[19].descriptorCount = 1; b[19].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     b[20].binding = 20; b[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[20].descriptorCount = 1; b[20].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;   // ice capture records
-    VkDescriptorBindingFlags bflags[21] = {};
+    b[21].binding = 21; b[21].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[21].descriptorCount = 1; b[21].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;   // flat slabs (ice lids) from the level files
+    VkDescriptorBindingFlags bflags[22] = {};
     bflags[17] = d->descIdx ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0;
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    bfi.bindingCount = 21;
+    bfi.bindingCount = 22;
     bfi.pBindingFlags = bflags;
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dl.pNext = d->descIdx ? &bfi : nullptr;
-    dl.bindingCount = 21;
+    dl.bindingCount = 22;
     dl.pBindings = b;
     VkResult r = d->CreateDescriptorSetLayout(d->device, &dl, nullptr, &d->paintDsl);
     if (r != VK_SUCCESS) { Logf("!!! rt: descriptor set layout failed (%d)", (int)r); return false; }
@@ -3025,7 +3027,7 @@ static bool EnsurePaintResources(DeviceData* d) {
 
     VkDescriptorPoolSize ps[6] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32 * 10}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32},
                                   {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 * 8}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 * (d->descIdx ? kTexMax : 1)}};
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 * 9}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 * (d->descIdx ? kTexMax : 1)}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 32;   // 16 for the trace ring, 16 for the water pass
     pi.poolSizeCount = 6;
@@ -3162,11 +3164,21 @@ static bool EnsurePaintResources(DeviceData* d) {
                 Logf("!!! rt: ice capture dummy buffer failed"); return false;
             }
         }
-        VkDescriptorBufferInfo mbi[7] = {{d->geoMatBuf, 0, VK_WHOLE_SIZE}, {d->matColBuf, 0, VK_WHOLE_SIZE}, {d->geoVBuf, 0, VK_WHOLE_SIZE}, {d->castBuf, 0, VK_WHOLE_SIZE},
-                                         {d->surfBuf, 0, VK_WHOLE_SIZE}, {d->texAliveBuf, 0, VK_WHOLE_SIZE}, {d->capDummy, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet mw[7] = {};
-        static const uint32_t kBind[7] = {11, 12, 13, 15, 18, 19, 20};
-        for (uint32_t k = 0; k < 7; ++k) {
+        if (!d->lidBuf) {     // binding 21: flat slabs of the level: [0] = count, then per slab 4 + 4 floats
+            VkDeviceAddress da = 0;
+            void* lp = nullptr;
+            if (!MakeBufEx(d, 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, d->lidBuf, d->lidMem, da) ||
+                d->MapMemory(d->device, d->lidMem, 0, VK_WHOLE_SIZE, 0, &lp) != VK_SUCCESS || !lp) {
+                Logf("!!! rt: ice lid slab buffer failed"); return false;
+            }
+            d->lidPtr = (float*)lp;
+            memset(lp, 0, 4096);
+        }
+        VkDescriptorBufferInfo mbi[8] = {{d->geoMatBuf, 0, VK_WHOLE_SIZE}, {d->matColBuf, 0, VK_WHOLE_SIZE}, {d->geoVBuf, 0, VK_WHOLE_SIZE}, {d->castBuf, 0, VK_WHOLE_SIZE},
+                                         {d->surfBuf, 0, VK_WHOLE_SIZE}, {d->texAliveBuf, 0, VK_WHOLE_SIZE}, {d->capDummy, 0, VK_WHOLE_SIZE}, {d->lidBuf, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet mw[8] = {};
+        static const uint32_t kBind[8] = {11, 12, 13, 15, 18, 19, 20, 21};
+        for (uint32_t k = 0; k < 8; ++k) {
             mw[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             mw[k].dstSet = d->paintSets[i];
             mw[k].dstBinding = kBind[k];
@@ -3174,7 +3186,7 @@ static bool EnsurePaintResources(DeviceData* d) {
             mw[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             mw[k].pBufferInfo = &mbi[k];
         }
-        d->UpdateDescriptorSets(d->device, 7, mw, 0, nullptr);
+        d->UpdateDescriptorSets(d->device, 8, mw, 0, nullptr);
     }
 
     d->paintOk = true;
@@ -4695,6 +4707,9 @@ static struct LevelState {
     uint64_t gen = 0;                                   // +1 for every level load
     std::shared_ptr<skylevel::Terrain> terrain;         // the ground of level `gen`, empty while loading / when it failed
     std::shared_ptr<skylevel::Models> models;           // its placed meshes, world space
+    // flat horizontal slabs of the level from the files (MeshShSl Cube lids over pits and the like): minX, minZ, maxX, maxZ, top y
+    std::vector<std::array<float, 5>> lids;
+    uint64_t lidsGen = 0;                               // gen the list belongs to (set when the model scan is done)
 } g_level;
 
 static void LevelWatch() {
@@ -4743,6 +4758,8 @@ static void LevelWatch() {
             g_level.name = wl;
             g_level.terrain.reset();
             g_level.models.reset();
+            g_level.lids.clear();
+            g_level.lidsGen = 0;
             gen = ++g_level.gen;
         }
         LARGE_INTEGER fq, t0, t1;
@@ -4757,17 +4774,43 @@ static void LevelWatch() {
              level.c_str(), t->idx.size() / 3, t->pos.size() / 3, t->cloudPatches, (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
              t->mn[0], t->mn[1], t->mn[2], t->mx[0], t->mx[1], t->mx[2]);
         { std::lock_guard<std::mutex> lk(g_level.mtx); if (g_level.gen == gen) g_level.terrain = t; }
-        if (g_levelModels) {   // the meshes placed in the level, in world space
+        {   // the placed models are read for the lid slabs even when levelmodels=0 (the ice pass uses the slabs to recognise ice under a lid)
             auto mo = std::make_shared<skylevel::Models>();
             std::string me;
             QueryPerformanceCounter(&t0);
             const bool mok = skylevel::LoadModels(root, wl, *mo, &me, g_modelsAll != 0);
             QueryPerformanceCounter(&t1);
-            Logf("level: %s - models from the files: %s %u placed, %zu triangles, %.1f ms | left out: hidden %u, switched on later %u, not solid %u, skinned %u, no file %u, unreadable %u",
-                 level.c_str(), mok ? "" : me.c_str(), mo->placed, mo->idx.size() / 3, (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
-                 mo->skippedHidden, mo->skippedDisabled, mo->skippedShader, mo->skippedBones, mo->missing, mo->broken);
-            std::lock_guard<std::mutex> lk(g_level.mtx);
-            if (mok && g_level.gen == gen) g_level.models = mo;
+            if (g_levelModels) {
+                Logf("level: %s - models from the files: %s %u placed, %zu triangles, %.1f ms | left out: hidden %u, switched on later %u, not solid %u, skinned %u, no file %u, unreadable %u",
+                     level.c_str(), mok ? "" : me.c_str(), mo->placed, mo->idx.size() / 3, (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
+                     mo->skippedHidden, mo->skippedDisabled, mo->skippedShader, mo->skippedBones, mo->missing, mo->broken);
+            }
+            std::vector<std::array<float, 5>> lids;
+            if (mok) {
+                for (size_t k = 0; k < mo->insts.size(); ++k) {
+                    const skylevel::Models::Inst& ins = mo->insts[k];
+                    if (!ins.vn || !ins.in) continue;
+                    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+                    for (uint32_t i = 0; i < ins.vn; ++i) {
+                        const float* p = &mo->pos[(size_t)(ins.v0 + i) * 3];
+                        for (int a = 0; a < 3; ++a) { if (p[a] < mn[a]) mn[a] = p[a]; if (p[a] > mx[a]) mx[a] = p[a]; }
+                    }
+                    const float h = mx[1] - mn[1], sx = mx[0] - mn[0], sz = mx[2] - mn[2];
+                    if (h <= 0.6f && sx >= 1.5f && sz >= 1.5f && sx * sz >= 3.0f)   // a flat horizontal slab
+                        lids.push_back({mn[0], mn[2], mx[0], mx[2], mx[1]});
+                }
+                if (lids.size() > 64) lids.resize(64);
+            }
+            const size_t nLids = lids.size();
+            {
+                std::lock_guard<std::mutex> lk(g_level.mtx);
+                if (g_level.gen == gen) {
+                    if (g_levelModels && mok) g_level.models = mo;
+                    g_level.lids = std::move(lids);
+                    g_level.lidsGen = gen;
+                }
+            }
+            if (mok) Logf("level: %s - flat slabs (ice lids) from the files: %zu (model scan %.1f ms)", level.c_str(), nLids, (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart);
         }
     }
 }
@@ -5211,8 +5254,8 @@ static void IceCapWriteFiles(IceCapInfo ci, std::vector<uint32_t> rec) {
         for (uint32_t k = 0; k < 13; ++k) if (nHit[k]) fprintf(f, "  %-3u %-58s %10llu\n", k, IceHitShort(k), (unsigned long long)nHit[k]);
         fprintf(f, "\nDRAWN SURFACE KIND (what the ray scene has at the pixel): 0 none/sky %llu | 1 level ground %llu | 2 cached mesh %llu | 3 dynamic (characters, instanced props) %llu | 4 level model %llu\n",
                 (unsigned long long)nKind[0], (unsigned long long)nKind[1], (unsigned long long)nKind[2], (unsigned long long)nKind[3], (unsigned long long)nKind[4]);
-        fprintf(f, "FLAGS: bit0 onGround, bit1 lid, bit2 gap ok, bit3 depth normal flat, bit4 probe ok, bit5 hit on screen, bit6 reflection hit the same ground triangle\n");
-        for (int fl = 0; fl < 128; ++fl) if (nFlags[fl] && (fl & ~127) == 0) fprintf(f, "  flags %3d (0x%02x): %10llu\n", fl, fl, (unsigned long long)nFlags[fl]);
+        fprintf(f, "FLAGS: bit0 onGround, bit1 lid, bit2 gap ok, bit3 depth normal flat, bit4 probe ok, bit5 hit on screen, bit6 reflection hit the same ground triangle, bit7 steep ice ground under a lid slab (reflected by the real slope normal)\n");
+        for (int fl = 0; fl < 256; ++fl) if (nFlags[fl]) fprintf(f, "  flags %3d (0x%02x): %10llu\n", fl, fl, (unsigned long long)nFlags[fl]);
 
         // ---- meshes drawn in the frame: every cached mesh, dynamic mesh and level model (with ice decisions and reflection hits)
         struct Row { uint64_t key; Grp g; };
@@ -6169,6 +6212,30 @@ static void InjectPaint(DeviceData* d, VkCommandBuffer cb, const DeviceData::Mai
             std::lock_guard<std::mutex> lk(d->cacheMtx);
             const VkDeviceAddress ia = d->lvl.blasAddr ? d->lvl.ibAddr : 0, va = d->lvl.blasAddr ? d->lvl.vbAddr : 0;
             par->lvl[0] = (uint32_t)ia; par->lvl[1] = (uint32_t)(ia >> 32); par->lvl[2] = (uint32_t)va; par->lvl[3] = (uint32_t)(va >> 32);
+        }
+        {   // flat slabs (ice lids) of the level from the files: the ice pass accepts steep ice ground under them (the slab itself may be culled or banned)
+            uint64_t lg = 0;
+            std::vector<std::array<float, 5>> lids;
+            {
+                std::lock_guard<std::mutex> lk(g_level.mtx);
+                lg = g_level.lidsGen;
+                if (d->lidPtr && lg && lg != d->lidGen) lids = g_level.lids;
+            }
+            if (d->lidPtr && lg != d->lidGen) {
+                if (lg == 0) {   // the next level is still being read: drop the previous level's slabs
+                    ((uint32_t*)d->lidPtr)[0] = 0;
+                    d->lidGen = 0;
+                } else {
+                    const uint32_t n = (uint32_t)std::min<size_t>(lids.size(), 64);
+                    ((uint32_t*)d->lidPtr)[0] = n;
+                    for (uint32_t i = 0; i < n; ++i) {
+                        float* q = d->lidPtr + 4 + (size_t)i * 8;
+                        q[0] = lids[i][0]; q[1] = lids[i][1]; q[2] = lids[i][2]; q[3] = lids[i][3];
+                        q[4] = lids[i][4]; q[5] = 0.0f; q[6] = 0.0f; q[7] = 0.0f;
+                    }
+                    d->lidGen = lg;
+                }
+            }
         }
         {
             std::lock_guard<std::mutex> lk(g_terrColMtx);

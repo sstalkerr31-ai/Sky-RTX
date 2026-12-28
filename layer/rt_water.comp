@@ -140,6 +140,7 @@ layout(set = 0, binding = 12, std430) readonly buffer MatColors { MatColor matCo
 layout(set = 0, binding = 15, std430) buffer CastHist { uint castHist[]; };   // castprobe: the ice pass writes how its test went for the middle pixel (words 210072..210079)
 #ifdef ICE
 layout(set = 0, binding = 20, std430) buffer IceCap { uint iceCapBuf[]; };   // Ctrl+F10 capture: 7 words per pixel (class, surface, material, reflection hit, RGBA8 screenshot)
+layout(set = 0, binding = 21, std430) readonly buffer IceLids { uint lidCount; uint lidPad[3]; vec4 lidRec[]; };   // flat slabs of the level from the files (ice lids): [2i] = minX,minZ,maxX,maxZ, [2i+1] = top y, ...
 #endif
 
 vec4 hitMaterial(uint inst, uint geom) {
@@ -552,15 +553,36 @@ void main() {
         }
         ICE_FINISH();
     }
-    if (abs(groundNormal(prim).y) < 0.8 && !lid) { cls = IC_STEEP; if (iceDbg) castHist[210072u] = 10u; ICE_FINISH(); }   // ice lies flat
-    ny8 = uint(clamp(abs(groundNormal(prim).y), 0.0, 1.0) * 255.0);
+    // ice lies flat: a flat triangle reflects with the up normal. A steep one reflects only under a flat lid slab of the level
+    // (the frozen pond under the MeshShSl slab; the slab is culled by the game from below and banned from the ray scene, so the slabs
+    // come from the level files) - there the real slope normal is used
+    vec3 gn = groundNormal(prim);
+    if (dot(gn, V) > 0.0) gn = -gn;              // the side the camera sees
+    ny8 = uint(clamp(abs(gn.y), 0.0, 1.0) * 255.0);
+    bool steep = gn.y < 0.8;
+    if (steep && !lid) {
+        bool underLid = false;
+        for (uint li = 0u; li < lidCount; ++li) {
+            vec4 a = lidRec[li * 2u]; vec4 b = lidRec[li * 2u + 1u];
+            if (P.x >= a.x && P.x <= a.z && P.z >= a.y && P.z <= a.w && P.y < b.x && b.x - P.y <= lidGap) { underLid = true; break; }
+        }
+        if (underLid) flags |= 128u;
+        else { cls = IC_STEEP; if (iceDbg) castHist[210072u] = 10u; ICE_FINISH(); }
+    }
     cls = lid ? IC_LID_ICE : IC_GROUND_ICE;
     float edge = smoothstep(0.3, 0.8, iceW);       // where the ice blends into snow the reflection fades
     // smooth, with the faintest unevenness so it does not look like glass
     vec2 hn = fract(sin(vec2(dot(floor(P.xz * 4.0), vec2(12.9898, 78.233)), dot(floor(P.xz * 4.0), vec2(39.346, 11.135)))) * 43758.5453) - 0.5;
-    vec3 N = normalize(vec3(hn.x * 0.012, 1.0, hn.y * 0.012));
-    vec3 R = reflect(V, N);
-    if (R.y < 0.0) R.y = -R.y;   // must not send the ray into the ice itself
+    vec3 N, R;
+    if (!steep || lid) {   // the reflecting surface itself is flat (flat ground or the lid slab): normal up
+        N = normalize(vec3(hn.x * 0.012, 1.0, hn.y * 0.012));
+        R = reflect(V, N);
+        if (R.y < 0.0) R.y = -R.y;   // must not send the ray into the ice itself
+    } else {               // steep ice under a lid: the real slope normal
+        N = normalize(gn + vec3(hn.x, 0.0, hn.y) * 0.012);
+        R = reflect(V, N);
+        if (dot(R, gn) < 0.02) R = normalize(R - gn * (dot(R, gn) - 0.02));   // must not send the ray into the ice itself
+    }
     vec3 wc = imageLoad(uWater, p).rgb;
     vec3 dbg;
     vec3 refl = traceRefl(P + N * 0.05, R, wc, dbg);
