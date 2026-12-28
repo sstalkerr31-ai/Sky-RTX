@@ -240,7 +240,7 @@ With materials on, ground next to blue rock clearly picks up its colour: about 1
 - [x] Locate the water and ice shaders, first reflection code
 - [x] Grass in the acceleration structure (experimental)
 - [x] Link geometry to materials, light off-screen hits (first version)
-- [ ] Confirm water and ice reflections on real water
+- [x] Confirm water and ice reflections on real water
 - [x] Read vertices at the ray hit, baked ambient for `RockFaceShMesh`
 - [ ] Baked ambient for the other shaders
 - [ ] UV lookup at the hit instead of one colour per material
